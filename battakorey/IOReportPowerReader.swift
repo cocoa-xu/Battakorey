@@ -73,7 +73,8 @@ enum IOReportPowerDecoder {
     static func reading(
         from samples: [IOReportEnergySample],
         duration: TimeInterval,
-        sampledAt: Date = Date()
+        sampledAt: Date = Date(),
+        suppressAllZeroPMGR: Bool = true
     ) -> IOReportPowerReading? {
         guard duration.isFinite, IOReportSampling.validWindow.contains(duration) else { return nil }
 
@@ -112,15 +113,14 @@ enum IOReportPowerDecoder {
 
         var cpuWatts = cpuPower(from: cpuAggregateWatts)
 
-        let pmgrValues = [
-            cpuWatts,
-            aneWatts,
-            memoryWatts,
-            gpuMemoryWatts,
-            displayWatts,
-            externalDisplayWatts
-        ]
-        if cpuWatts == 0, pmgrValues.compactMap({ $0 }).allSatisfy({ $0 == 0 }) {
+        if suppressAllZeroPMGR, isAllZeroPMGR(
+            cpuWatts: cpuWatts,
+            aneWatts: aneWatts,
+            memoryWatts: memoryWatts,
+            gpuMemoryWatts: gpuMemoryWatts,
+            displayWatts: displayWatts,
+            externalDisplayWatts: externalDisplayWatts
+        ) {
             // An active Mac cannot consume zero CPU energy over a valid sampling window;
             // all-zero PMGR counters indicate entitlement-gated Energy Model channels.
             cpuWatts = nil
@@ -153,6 +153,47 @@ enum IOReportPowerDecoder {
             sampledAt: sampledAt,
             measurementWindow: duration
         )
+    }
+
+    static func hasPositivePMGR(in reading: IOReportPowerReading) -> Bool {
+        [
+            reading.cpuWatts,
+            reading.aneWatts,
+            reading.memoryWatts,
+            reading.gpuMemoryWatts,
+            reading.displayWatts,
+            reading.externalDisplayWatts
+        ].compactMap { $0 }.contains { $0 > 0 }
+    }
+
+    static func isAllZeroPMGR(in reading: IOReportPowerReading) -> Bool {
+        isAllZeroPMGR(
+            cpuWatts: reading.cpuWatts,
+            aneWatts: reading.aneWatts,
+            memoryWatts: reading.memoryWatts,
+            gpuMemoryWatts: reading.gpuMemoryWatts,
+            displayWatts: reading.displayWatts,
+            externalDisplayWatts: reading.externalDisplayWatts
+        )
+    }
+
+    private static func isAllZeroPMGR(
+        cpuWatts: Double?,
+        aneWatts: Double?,
+        memoryWatts: Double?,
+        gpuMemoryWatts: Double?,
+        displayWatts: Double?,
+        externalDisplayWatts: Double?
+    ) -> Bool {
+        let pmgrValues = [
+            cpuWatts,
+            aneWatts,
+            memoryWatts,
+            gpuMemoryWatts,
+            displayWatts,
+            externalDisplayWatts
+        ]
+        return cpuWatts == 0 && pmgrValues.compactMap { $0 }.allSatisfy { $0 == 0 }
     }
 
     private static func cpuPower(from values: [Int?: Double]) -> Double? {
@@ -205,6 +246,101 @@ enum IOReportPowerDecoder {
     }
 }
 
+struct IOReportPowerTracker {
+    struct Evaluation: Equatable {
+        let reading: IOReportPowerReading?
+        let shouldAdvanceBaseline: Bool
+    }
+
+    private(set) var hasObservedLivePMGR = false
+    private var lastReading: IOReportPowerReading?
+    private var lastReadingUptime: TimeInterval?
+
+    func shouldSample(lastAttemptTimestamp: TimeInterval?, at uptime: TimeInterval) -> Bool {
+        guard let lastAttemptTimestamp else { return true }
+        let elapsed = uptime - lastAttemptTimestamp
+        return elapsed < 0 || elapsed >= IOReportSampling.minimumRefreshInterval
+    }
+
+    func cachedReading(at uptime: TimeInterval) -> IOReportPowerReading? {
+        guard let lastReading, let lastReadingUptime else { return nil }
+        let age = uptime - lastReadingUptime
+        guard age >= 0, age <= PowerObservationFreshness.live else { return nil }
+        return lastReading
+    }
+
+    mutating func evaluate(
+        samples: [IOReportEnergySample],
+        duration: TimeInterval,
+        at uptime: TimeInterval,
+        sampledAt: Date = Date()
+    ) -> Evaluation {
+        guard duration.isFinite, IOReportSampling.validWindow.contains(duration) else {
+            if cachedReading(at: uptime) == nil {
+                lastReading = nil
+                lastReadingUptime = nil
+            }
+            let resetBaseline = !duration.isFinite
+                || duration <= 0
+                || duration > IOReportSampling.validWindow.upperBound
+            return Evaluation(
+                reading: cachedReading(at: uptime),
+                shouldAdvanceBaseline: resetBaseline
+            )
+        }
+
+        guard let rawReading = IOReportPowerDecoder.reading(
+            from: samples,
+            duration: duration,
+            sampledAt: sampledAt,
+            suppressAllZeroPMGR: false
+        ) else {
+            return Evaluation(
+                reading: cachedReading(at: uptime),
+                shouldAdvanceBaseline: true
+            )
+        }
+
+        if IOReportPowerDecoder.hasPositivePMGR(in: rawReading) {
+            hasObservedLivePMGR = true
+            lastReading = rawReading
+            lastReadingUptime = uptime
+            return Evaluation(reading: rawReading, shouldAdvanceBaseline: true)
+        }
+
+        if IOReportPowerDecoder.isAllZeroPMGR(in: rawReading) {
+            if hasObservedLivePMGR {
+                if duration < IOReportSampling.maximumZeroPMGRHoldover,
+                   let cached = cachedReading(at: uptime) {
+                    return Evaluation(reading: cached, shouldAdvanceBaseline: false)
+                }
+                lastReading = rawReading
+                lastReadingUptime = uptime
+                return Evaluation(reading: rawReading, shouldAdvanceBaseline: true)
+            }
+
+            let suppressed = IOReportPowerDecoder.reading(
+                from: samples,
+                duration: duration,
+                sampledAt: sampledAt,
+                suppressAllZeroPMGR: true
+            )
+            if let suppressed {
+                lastReading = suppressed
+                lastReadingUptime = uptime
+            }
+            return Evaluation(
+                reading: suppressed ?? cachedReading(at: uptime),
+                shouldAdvanceBaseline: true
+            )
+        }
+
+        lastReading = rawReading
+        lastReadingUptime = uptime
+        return Evaluation(reading: rawReading, shouldAdvanceBaseline: true)
+    }
+}
+
 final class IOReportPowerReader {
     private let api: IOReportAPI
     private let channels: CFMutableDictionary
@@ -212,6 +348,8 @@ final class IOReportPowerReader {
     private let retainedSubscribedChannels: CFMutableDictionary?
     private var previousSample: CFDictionary?
     private var previousTimestamp: TimeInterval?
+    private var lastAttemptTimestamp: TimeInterval?
+    private var tracker = IOReportPowerTracker()
 
     init?() {
         guard let api = IOReportAPI(),
@@ -219,7 +357,7 @@ final class IOReportPowerReader {
             return nil
         }
 
-        var subscribedChannels: CFMutableDictionary?
+        var subscribedChannels: Unmanaged<CFMutableDictionary>?
         guard let subscription = api.createSubscription(
             nil,
             channels,
@@ -230,28 +368,37 @@ final class IOReportPowerReader {
             return nil
         }
 
+        let retainedChannels = subscribedChannels?.takeRetainedValue()
         self.api = api
         self.channels = channels
         self.subscription = subscription
-        self.retainedSubscribedChannels = subscribedChannels
+        self.retainedSubscribedChannels = retainedChannels
+
+        let sampleChannels = retainedChannels ?? channels
+        if let initialSample = api.createSamples(subscription, sampleChannels, nil)?.takeRetainedValue() {
+            let now = ProcessInfo.processInfo.systemUptime
+            self.previousSample = initialSample
+            self.previousTimestamp = now
+            self.lastAttemptTimestamp = now
+        }
     }
 
     deinit {
         Unmanaged<AnyObject>.fromOpaque(subscription).release()
     }
 
-    func read() -> IOReportPowerReading? {
+    func read(at date: Date = Date()) -> IOReportPowerReading? {
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        if !tracker.shouldSample(lastAttemptTimestamp: lastAttemptTimestamp, at: timestamp) {
+            return tracker.cachedReading(at: timestamp)
+        }
+        lastAttemptTimestamp = timestamp
+
         let sampleChannels = retainedSubscribedChannels ?? channels
         guard let sample = api.createSamples(subscription, sampleChannels, nil)?.takeRetainedValue() else {
             previousSample = nil
             previousTimestamp = nil
-            return nil
-        }
-
-        let timestamp = ProcessInfo.processInfo.systemUptime
-        defer {
-            previousSample = sample
-            previousTimestamp = timestamp
+            return tracker.cachedReading(at: timestamp)
         }
 
         guard let previousSample,
@@ -259,15 +406,23 @@ final class IOReportPowerReader {
               timestamp > previousTimestamp,
               let delta = api.createSamplesDelta(previousSample, sample, nil)?.takeRetainedValue()
         else {
-            return nil
+            self.previousSample = sample
+            self.previousTimestamp = timestamp
+            return tracker.cachedReading(at: timestamp)
         }
 
         let samples = api.energySamples(in: delta)
-        return IOReportPowerDecoder.reading(
-            from: samples,
+        let evaluation = tracker.evaluate(
+            samples: samples,
             duration: timestamp - previousTimestamp,
-            sampledAt: Date()
+            at: timestamp,
+            sampledAt: date
         )
+        if evaluation.shouldAdvanceBaseline {
+            self.previousSample = sample
+            self.previousTimestamp = timestamp
+        }
+        return evaluation.reading
     }
 }
 
@@ -288,7 +443,7 @@ private final class IOReportAPI {
     typealias CreateSubscription = @convention(c) (
         UnsafeRawPointer?,
         CFMutableDictionary,
-        UnsafeMutablePointer<CFMutableDictionary?>?,
+        UnsafeMutablePointer<Unmanaged<CFMutableDictionary>?>?,
         UInt64,
         UnsafeRawPointer?
     ) -> UnsafeMutableRawPointer?
@@ -494,6 +649,8 @@ private final class IOReportAPI {
 
 private enum IOReportSampling {
     static let validWindow = 0.05...5.0
+    static let minimumRefreshInterval: TimeInterval = 0.75
+    static let maximumZeroPMGRHoldover: TimeInterval = 3.0
 }
 
 private enum IOReportChannelScope {

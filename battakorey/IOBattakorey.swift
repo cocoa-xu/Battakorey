@@ -74,7 +74,7 @@ final class IOKitBatteryInfoProvider: BatteryInfoProviding {
             hasBattery: hasBattery,
             hardwareProfile: hardwareProfileReader.profile(),
             smcPower: smcPowerReader.read(at: date),
-            ioReportPower: ioReportPowerReader?.read(),
+            ioReportPower: ioReportPowerReader?.read(at: date),
             gpuPower: gpuPowerReader.read(at: date),
             systemHealth: hasBattery ? systemHealthReader.read(at: date) : nil,
             portPower: portPower(at: date, uptime: uptime),
@@ -170,7 +170,7 @@ final class IOKitBatteryInfoProvider: BatteryInfoProviding {
 private enum BatteryProviderPolicy {
     static let diagnosticRegistryInterval: TimeInterval = 10
     static let slowRegistryInterval: TimeInterval = 60
-    static let portPowerInterval: TimeInterval = 5
+    static let portPowerInterval: TimeInterval = 4
 }
 
 private enum BatteryRegistryReadOption {
