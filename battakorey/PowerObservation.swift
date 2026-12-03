@@ -40,6 +40,7 @@ enum ElectricalObservationSource: Equatable {
     case batteryController
     case smc
     case ioReport
+    case gpuAccelerator
     case systemInformation
     case portRegistry
 }
@@ -83,6 +84,7 @@ struct ElectricalObservation: Equatable {
 
 struct PowerContract: Equatable {
     let portNumber: Int?
+    let connectorKind: PortPowerConnectorKind
     let voltageVolts: Double
     let currentAmps: Double?
     let maximumPowerWatts: Double?
@@ -94,6 +96,36 @@ struct PowerContract: Equatable {
     let stability: ObservationStability
     let accessTier: ObservationAccessTier
     let confidence: ObservationConfidence
+
+    init(
+        portNumber: Int?,
+        connectorKind: PortPowerConnectorKind = .usbTypeC,
+        voltageVolts: Double,
+        currentAmps: Double?,
+        maximumPowerWatts: Double?,
+        kind: ElectricalObservationKind,
+        direction: ElectricalDirection,
+        source: ElectricalObservationSource,
+        sampledAt: Date,
+        freshnessLimit: TimeInterval,
+        stability: ObservationStability,
+        accessTier: ObservationAccessTier,
+        confidence: ObservationConfidence
+    ) {
+        self.portNumber = portNumber
+        self.connectorKind = connectorKind
+        self.voltageVolts = voltageVolts
+        self.currentAmps = currentAmps
+        self.maximumPowerWatts = maximumPowerWatts
+        self.kind = kind
+        self.direction = direction
+        self.source = source
+        self.sampledAt = sampledAt
+        self.freshnessLimit = freshnessLimit
+        self.stability = stability
+        self.accessTier = accessTier
+        self.confidence = confidence
+    }
 
     func isFresh(at date: Date = Date()) -> Bool {
         let age = date.timeIntervalSince(sampledAt)

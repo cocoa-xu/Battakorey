@@ -277,6 +277,195 @@ final class BatterySnapshotTests: XCTestCase {
         XCTAssertTrue(battery.offeredPowerContracts.isEmpty)
         XCTAssertTrue(battery.negotiatedPowerContracts.isEmpty)
     }
+
+    func testParsesSMCSystemPowerControllerInputFallbacksAndWallEstimates() throws {
+        let sampledAt = Date(timeIntervalSince1970: 1_000)
+        let rawData = BatteryRawData(
+            registry: [
+                "BatteryInstalled": false,
+                "ExternalConnected": true,
+                "PowerTelemetryData": [
+                    "SystemLoad": 18_000,
+                    "SystemEnergyConsumed": 5_000,
+                    "SystemVoltageIn": 12_100,
+                    "SystemCurrentIn": 1_500,
+                    "SystemPowerIn": 18_150,
+                    "WallEnergyEstimate": 5_600,
+                    "AdapterEfficiencyLoss": 600
+                ]
+            ],
+            powerSource: [:],
+            adapter: nil,
+            hasBattery: false,
+            smcPower: SMCPowerReading(
+                batteryWatts: nil,
+                inputVolts: nil,
+                inputAmps: nil,
+                inputWatts: nil,
+                systemWatts: 18.4,
+                sampledAt: sampledAt
+            ),
+            powerCondition: PowerConditionReading(
+                thermalPressure: .nominal,
+                thermalWarning: nil,
+                cpuPowerLimits: nil,
+                systemLoadAdvisory: SystemLoadAdvisory(
+                    combined: .ok,
+                    thermal: .great,
+                    battery: .ok,
+                    user: .ok
+                ),
+                isLowPowerModeEnabled: true,
+                sampledAt: sampledAt
+            ),
+            sampledAt: sampledAt
+        )
+
+        let battery = try XCTUnwrap(BatterySnapshot(rawData: rawData))
+
+        XCTAssertEqual(try XCTUnwrap(battery.liveSystemPower?.value), 18.4, accuracy: 0.001)
+        XCTAssertEqual(battery.liveSystemPower?.source, .smc)
+        XCTAssertEqual(battery.liveSystemPower?.kind, .measured)
+        XCTAssertEqual(try XCTUnwrap(battery.inputVoltage?.value), 12.1, accuracy: 0.001)
+        XCTAssertEqual(battery.inputVoltage?.source, .batteryController)
+        XCTAssertEqual(try XCTUnwrap(battery.inputCurrent?.value), 1.5, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(battery.liveInputPower?.value), 18.15, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(battery.estimatedWallPower?.value), 20.16, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(battery.adapterEfficiencyLoss?.value), 2.16, accuracy: 0.001)
+        XCTAssertEqual(battery.lowPowerModeActive, true)
+    }
+
+    func testRejectsWallPowerEstimatesWhenTelemetryScaleDoesNotValidate() throws {
+        let rawData = BatteryRawData(
+            registry: [
+                "BatteryInstalled": false,
+                "ExternalConnected": true,
+                "PowerTelemetryData": [
+                    "SystemLoad": 18_000,
+                    "SystemEnergyConsumed": 18_000,
+                    "WallEnergyEstimate": 20_000,
+                    "AdapterEfficiencyLoss": 2_000
+                ]
+            ],
+            powerSource: [:],
+            adapter: nil,
+            hasBattery: false
+        )
+
+        let battery = try XCTUnwrap(BatterySnapshot(rawData: rawData))
+
+        XCTAssertNil(battery.estimatedWallPower)
+        XCTAssertNil(battery.adapterEfficiencyLoss)
+    }
+
+    func testUsesGPUAcceleratorFallbackAndExposesPowerLimit() throws {
+        let sampledAt = Date(timeIntervalSince1970: 1_000)
+        let agxReading = GPUPowerReading(
+            filteredWatts: 12.75,
+            absoluteLimitWatts: 150,
+            maximumPowerWatts: 170,
+            sampledAt: sampledAt
+        )
+
+        let noIOReport = try XCTUnwrap(BatterySnapshot(rawData: BatteryRawData(
+            registry: ["BatteryInstalled": false, "ExternalConnected": true],
+            powerSource: [:],
+            adapter: nil,
+            hasBattery: false,
+            gpuPower: agxReading,
+            sampledAt: sampledAt
+        )))
+        XCTAssertEqual(try XCTUnwrap(noIOReport.effectiveGPUPower?.value), 12.75, accuracy: 0.001)
+        XCTAssertEqual(noIOReport.effectiveGPUPower?.source, .gpuAccelerator)
+        XCTAssertEqual(try XCTUnwrap(noIOReport.gpuPowerLimit?.value), 150, accuracy: 0.001)
+
+        let zeroIOReportGPU = try XCTUnwrap(BatterySnapshot(rawData: BatteryRawData(
+            registry: ["BatteryInstalled": false, "ExternalConnected": true],
+            powerSource: [:],
+            adapter: nil,
+            hasBattery: false,
+            ioReportPower: IOReportPowerReading(
+                cpuWatts: nil,
+                gpuWatts: 0,
+                aneWatts: nil,
+                memoryWatts: nil,
+                gpuMemoryWatts: nil,
+                displayWatts: nil,
+                externalDisplayWatts: nil,
+                sampledAt: sampledAt,
+                measurementWindow: 1
+            ),
+            gpuPower: agxReading,
+            sampledAt: sampledAt
+        )))
+        XCTAssertEqual(try XCTUnwrap(zeroIOReportGPU.effectiveGPUPower?.value), 12.75, accuracy: 0.001)
+        XCTAssertEqual(zeroIOReportGPU.effectiveGPUPower?.source, .gpuAccelerator)
+
+        let activeIOReportGPU = try XCTUnwrap(BatterySnapshot(rawData: BatteryRawData(
+            registry: ["BatteryInstalled": false, "ExternalConnected": true],
+            powerSource: [:],
+            adapter: nil,
+            hasBattery: false,
+            ioReportPower: IOReportPowerReading(
+                cpuWatts: nil,
+                gpuWatts: 19.2,
+                aneWatts: nil,
+                memoryWatts: nil,
+                gpuMemoryWatts: nil,
+                displayWatts: nil,
+                externalDisplayWatts: nil,
+                sampledAt: sampledAt,
+                measurementWindow: 1
+            ),
+            gpuPower: agxReading,
+            sampledAt: sampledAt
+        )))
+        XCTAssertEqual(try XCTUnwrap(activeIOReportGPU.effectiveGPUPower?.value), 19.2, accuracy: 0.001)
+        XCTAssertEqual(activeIOReportGPU.effectiveGPUPower?.source, .ioReport)
+    }
+
+    func testPreservesMagSafeConnectorAndUPSPowerState() throws {
+        let sampledAt = Date(timeIntervalSince1970: 1_000)
+        let magSafeSnapshot = try XCTUnwrap(BatterySnapshot(rawData: BatteryRawData(
+            registry: ["CurrentCapacity": 80, "ExternalConnected": true],
+            powerSource: ["Power Source State": "AC Power"],
+            adapter: nil,
+            portPower: PortPowerReading(
+                sources: [
+                    PortPowerSourceReading(
+                        portNumber: 1,
+                        connectorKind: .magSafe,
+                        kind: .usbPD,
+                        advertisedOptions: [],
+                        selectedOption: PortPowerOption(
+                            voltageVolts: 28,
+                            maximumCurrentAmps: 5,
+                            maximumPowerWatts: 140
+                        ),
+                        connectionActive: true
+                    )
+                ],
+                sampledAt: sampledAt
+            ),
+            sampledAt: sampledAt
+        )))
+        XCTAssertEqual(magSafeSnapshot.negotiatedPowerContracts.first?.connectorKind, .magSafe)
+        XCTAssertEqual(magSafeSnapshot.negotiatedPowerContracts.first?.maximumPowerWatts, 140)
+
+        let upsSnapshot = try XCTUnwrap(BatterySnapshot(rawData: BatteryRawData(
+            registry: ["BatteryInstalled": false],
+            powerSource: [
+                "Type": "UPS",
+                "Power Source State": "UPS Power",
+                "Current Capacity": 85
+            ],
+            adapter: nil,
+            hasBattery: false,
+            sampledAt: sampledAt
+        )))
+        XCTAssertEqual(upsSnapshot.powerSource, .ups)
+        XCTAssertFalse(upsSnapshot.isExternallyPowered)
+    }
 }
 
 private enum TestAdapterErrorFlag {

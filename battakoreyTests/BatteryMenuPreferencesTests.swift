@@ -19,6 +19,7 @@ final class BatteryMenuPreferencesTests: XCTestCase {
             .batteryCondition,
             .batteryPower,
             .cycles,
+            .systemPower,
             .systemDraw,
             .adapterRating,
             .liveInput
@@ -130,10 +131,16 @@ final class BatteryMenuPreferencesTests: XCTestCase {
         XCTAssertFalse(model.showsPreference(.cycles))
         XCTAssertFalse(model.showsPreference(.cellVoltages))
         XCTAssertTrue(model.showsPreference(.status))
+        XCTAssertTrue(model.showsPreference(.systemPower))
         XCTAssertTrue(model.showsPreference(.systemDraw))
         XCTAssertTrue(model.showsPreference(.adapterRating))
         XCTAssertTrue(model.showsPreference(.liveInput))
+        XCTAssertTrue(model.showsPreference(.wallPower))
+        XCTAssertTrue(model.showsPreference(.adapterLoss))
         XCTAssertTrue(model.showsPreference(.cpuPower))
+        XCTAssertTrue(model.showsPreference(.gpuPowerLimit))
+        XCTAssertTrue(model.showsPreference(.thermalWarning))
+        XCTAssertTrue(model.showsPreference(.systemLoadAdvisory))
 
         model.setShowsBatteryOnlyPreferences(true)
 

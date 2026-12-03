@@ -125,6 +125,10 @@ struct BattakoreyPreferencesRoot: View {
                         caption: "Choose the measured DC input values shown in the menu.",
                         options: Self.liveMeasurementOptions
                     )
+                    if displaysAny(Self.adapterEstimateOptions) {
+                        PreferencesRowSeparator()
+                        optionRows(Self.adapterEstimateOptions)
+                    }
                 }
                 optionSection("Diagnostics", options: Self.diagnosticOptions)
             }
@@ -176,11 +180,19 @@ struct BattakoreyPreferencesRoot: View {
             icon: .system("cpu")
         ) {
             PreferencesPaneStack {
-                multiSelectSection(
-                    "Processor",
-                    caption: "Choose the CPU, GPU, and Neural Engine estimates shown in the menu.",
-                    options: Self.processorPowerOptions
-                )
+                if displaysAny(Self.processorPowerOptions) || displaysAny(Self.processorLimitOptions) {
+                    PreferencesSection("Processor") {
+                        multiSelectRow(
+                            title: "Visible Readings",
+                            caption: "Choose the CPU, GPU, and Neural Engine estimates shown in the menu.",
+                            options: Self.processorPowerOptions
+                        )
+                        if displaysAny(Self.processorPowerOptions), displaysAny(Self.processorLimitOptions) {
+                            PreferencesRowSeparator()
+                        }
+                        optionRows(Self.processorLimitOptions)
+                    }
+                }
                 multiSelectSection(
                     "Memory",
                     caption: "Choose the system memory and GPU SRAM estimates shown in the menu.",
@@ -190,7 +202,7 @@ struct BattakoreyPreferencesRoot: View {
                     "Display",
                     caption: "Choose the built-in and external display estimates shown in the menu.",
                     options: Self.displayPowerOptions,
-                    footer: "All component readings are sampled once per second through IOReport and disappear gracefully when a channel is unavailable."
+                    footer: "Component readings are sampled once per second through IOReport and the graphics driver, and disappear gracefully when unavailable."
                 )
             }
         }
@@ -368,24 +380,34 @@ struct BattakoreyPreferencesRoot: View {
         BatteryMenuOption(id: .current, title: "Current", caption: "Signed charge or discharge current."),
         BatteryMenuOption(id: .batteryPower, title: "Battery Flow", caption: "Signed measured charge or discharge at the battery rail."),
         BatteryMenuOption(id: .chargeTarget, title: "Controller Charge Target", caption: "Configured charging target; not a measured battery flow."),
+        BatteryMenuOption(id: .systemPower, title: "System Power", caption: "Measured total system power from the SMC."),
         BatteryMenuOption(id: .systemDraw, title: "Controller System Load", caption: "Coarse system-load estimate reported by the battery controller.")
     ]
 
     private static let adapterCapabilityOptions = [
         BatteryMenuOption(id: .adapterRating, title: "Adapter Rating", caption: "Advertised adapter wattage."),
         BatteryMenuOption(id: .powerContract, title: "Adapter Electrical Capability", caption: "Adapter voltage and current capability; not a negotiated PD contract."),
-        BatteryMenuOption(id: .pdContract, title: "USB-C PD Contract", caption: "Selected contract joined to an active physical USB-C port.")
+        BatteryMenuOption(id: .pdContract, title: "Power Delivery Contract", caption: "Selected contract joined to an active USB-C or MagSafe port.")
     ]
 
     private static let liveMeasurementOptions = [
-        BatteryMenuOption(id: .liveInput, title: "Live Input", caption: "Measured DC input power from the SMC."),
+        BatteryMenuOption(id: .liveInput, title: "Live Input", caption: "Measured DC input power from the SMC or battery controller."),
         BatteryMenuOption(id: .dcInputRail, title: "DC Input Rail", caption: "Measured DC input voltage and current.")
+    ]
+
+    private static let adapterEstimateOptions = [
+        BatteryMenuOption(id: .wallPower, title: "Estimated Wall Power", caption: "Controller estimate of AC wall draw including adapter losses."),
+        BatteryMenuOption(id: .adapterLoss, title: "Adapter Conversion Loss", caption: "Controller estimate of power lost in the adapter or power supply.")
     ]
 
     private static let processorPowerOptions = [
         BatteryMenuOption(id: .cpuPower, title: "CPU", caption: "Combined efficiency and performance core energy."),
-        BatteryMenuOption(id: .gpuPower, title: "GPU", caption: "Graphics processor energy-model estimate."),
+        BatteryMenuOption(id: .gpuPower, title: "GPU", caption: "Graphics processor energy-model or driver power estimate."),
         BatteryMenuOption(id: .anePower, title: "Neural Engine", caption: "Apple Neural Engine activity and energy use.")
+    ]
+
+    private static let processorLimitOptions = [
+        BatteryMenuOption(id: .gpuPowerLimit, title: "GPU Power Limit", caption: "Active GPU power budget reported by the graphics driver.")
     ]
 
     private static let memoryPowerOptions = [
@@ -407,6 +429,8 @@ struct BattakoreyPreferencesRoot: View {
         BatteryMenuOption(id: .optimizedCharging, title: "Optimized Charging", caption: "Whether macOS charge protection is engaged."),
         BatteryMenuOption(id: .lowPowerMode, title: "Low Power Mode", caption: "Current system energy-saving state."),
         BatteryMenuOption(id: .thermalPressure, title: "Thermal Pressure", caption: "Public process-level thermal pressure state."),
+        BatteryMenuOption(id: .thermalWarning, title: "Thermal Warning", caption: "Public IOPM thermal warning level when supported."),
+        BatteryMenuOption(id: .systemLoadAdvisory, title: "System Load Advisory", caption: "Public IOKit system load, thermal, and battery advisory."),
         BatteryMenuOption(id: .cpuPowerLimits, title: "CPU Power Limits", caption: "Public CPU restrictions imposed by thermal or power constraints."),
         BatteryMenuOption(id: .failureStatus, title: "Failure Status", caption: "Permanent controller failure flags."),
         BatteryMenuOption(id: .cellDisconnects, title: "Cell Disconnects", caption: "Recorded battery cell disconnect events."),

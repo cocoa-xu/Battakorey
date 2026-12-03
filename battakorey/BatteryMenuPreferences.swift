@@ -20,9 +20,11 @@ enum BatteryMenuItemID: String, CaseIterable, Hashable {
     case current
     case batteryPower
     case chargeTarget
+    case systemPower
     case systemDraw
     case cpuPower
     case gpuPower
+    case gpuPowerLimit
     case anePower
     case memoryPower
     case gpuMemoryPower
@@ -32,6 +34,8 @@ enum BatteryMenuItemID: String, CaseIterable, Hashable {
     case powerContract
     case liveInput
     case dcInputRail
+    case wallPower
+    case adapterLoss
     case pdContract
     case optimizedCharging
     case lowPowerMode
@@ -45,6 +49,8 @@ enum BatteryMenuItemID: String, CaseIterable, Hashable {
     case capacityEstimated
     case batteryFailureModes
     case thermalPressure
+    case thermalWarning
+    case systemLoadAdvisory
     case cpuPowerLimits
     case cellVoltages
     case cellVoltageDelta
@@ -109,9 +115,11 @@ extension BatteryMenuItemID {
         case .missingBatteryWarning,
              .status,
              .powerSource,
+             .systemPower,
              .systemDraw,
              .cpuPower,
              .gpuPower,
+             .gpuPowerLimit,
              .anePower,
              .memoryPower,
              .gpuMemoryPower,
@@ -121,10 +129,14 @@ extension BatteryMenuItemID {
              .powerContract,
              .liveInput,
              .dcInputRail,
+             .wallPower,
+             .adapterLoss,
              .pdContract,
              .lowPowerMode,
              .adapterErrors,
              .thermalPressure,
+             .thermalWarning,
+             .systemLoadAdvisory,
              .cpuPowerLimits:
             return false
         }
@@ -175,6 +187,7 @@ struct BatteryMenuVisibility: Equatable {
             .batteryCondition,
             .batteryPower,
             .cycles,
+            .systemPower,
             .systemDraw,
             .adapterRating,
             .liveInput

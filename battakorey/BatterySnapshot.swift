@@ -8,6 +8,7 @@ struct BatteryRawData {
     let hardwareProfile: HardwareProfile?
     let smcPower: SMCPowerReading?
     let ioReportPower: IOReportPowerReading?
+    let gpuPower: GPUPowerReading?
     let systemHealth: SystemBatteryHealthReading?
     let portPower: PortPowerReading?
     let powerCondition: PowerConditionReading?
@@ -21,6 +22,7 @@ struct BatteryRawData {
         hardwareProfile: HardwareProfile? = nil,
         smcPower: SMCPowerReading? = nil,
         ioReportPower: IOReportPowerReading? = nil,
+        gpuPower: GPUPowerReading? = nil,
         systemHealth: SystemBatteryHealthReading? = nil,
         portPower: PortPowerReading? = nil,
         powerCondition: PowerConditionReading? = nil,
@@ -33,6 +35,7 @@ struct BatteryRawData {
         self.hardwareProfile = hardwareProfile
         self.smcPower = smcPower
         self.ioReportPower = ioReportPower
+        self.gpuPower = gpuPower
         self.systemHealth = systemHealth
         self.portPower = portPower
         self.powerCondition = powerCondition
@@ -134,15 +137,19 @@ struct BatterySnapshot: Equatable {
     let lifetimeDetails: BatteryLifetimeDetails?
     let batteryFlow: ElectricalObservation?
     let chargingTargetPower: ElectricalObservation?
+    let liveSystemPower: ElectricalObservation?
     let controllerSystemLoad: ElectricalObservation?
     let adapterRating: ElectricalObservation?
     let adapterCapability: PowerContract?
     let inputVoltage: ElectricalObservation?
     let inputCurrent: ElectricalObservation?
     let liveInputPower: ElectricalObservation?
+    let estimatedWallPower: ElectricalObservation?
+    let adapterEfficiencyLoss: ElectricalObservation?
     let offeredPowerContracts: [PowerContract]
     let negotiatedPowerContracts: [PowerContract]
     let ioReportPower: IOReportPowerReading?
+    let gpuPower: GPUPowerReading?
     let officialCondition: String?
     let officialMaximumCapacityPercentage: Int?
     let publicHealthHint: String?
@@ -180,6 +187,22 @@ struct BatterySnapshot: Equatable {
         hasBattery ? chargePercentage : PowerPercentage.validRange.upperBound
     }
 
+    var effectiveGPUPower: ElectricalObservation? {
+        if let ioReportGPU = ioReportPower?.gpuPower {
+            if ioReportGPU.value == 0,
+               let acceleratorGPU = gpuPower?.filteredPower,
+               acceleratorGPU.value > 0 {
+                return acceleratorGPU
+            }
+            return ioReportGPU
+        }
+        return gpuPower?.filteredPower
+    }
+
+    var gpuPowerLimit: ElectricalObservation? {
+        gpuPower?.powerLimit
+    }
+
     init?(rawData: BatteryRawData) {
         let registry = rawData.registry
         let powerSourceData = rawData.powerSource
@@ -194,7 +217,12 @@ struct BatterySnapshot: Equatable {
         let reportedExternalConnected = Self.boolean(in: registry, key: "ExternalConnected")
             ?? Self.boolean(in: registry, key: "AppleRawExternalConnected")
             ?? (sourceName == "AC Power")
-        let externalConnected = rawData.hasBattery ? reportedExternalConnected : true
+        let externalConnected: Bool
+        if sourceName == "UPS Power" {
+            externalConnected = false
+        } else {
+            externalConnected = rawData.hasBattery ? reportedExternalConnected : true
+        }
         let isCharging = Self.boolean(in: registry, key: "IsCharging")
             ?? Self.boolean(in: powerSourceData, key: "Is Charging")
             ?? false
@@ -282,14 +310,24 @@ struct BatterySnapshot: Equatable {
         self.lifetimeDetails = Self.lifetimeDetails(from: lifetimeData)
 
         let chargerData = Self.dictionary(in: registry, key: "ChargerData")
+        let telemetry = Self.dictionary(in: registry, key: "PowerTelemetryData")
         let gaugePower = Self.product(
             voltageVolts,
             currentAmps,
             range: BatteryValueLimits.batteryPowerWatts
         )
+        let telemetryBatteryPower = rawData.hasBattery
+            ? Self.scaledInteger(
+                in: telemetry ?? [:],
+                key: "BatteryPower",
+                divisor: PowerUnitConversion.milliUnitsPerUnit,
+                range: BatteryValueLimits.batteryPowerWatts
+            )
+            : nil
         self.batteryFlow = Self.batteryFlow(
             smc: rawData.smcPower,
             gaugePower: gaugePower,
+            telemetryBatteryPower: telemetryBatteryPower,
             currentAmps: currentAmps,
             isCharging: isCharging,
             isExternallyPowered: externalConnected,
@@ -324,8 +362,24 @@ struct BatterySnapshot: Equatable {
             self.chargingTargetPower = nil
         }
 
-        let telemetry = Self.dictionary(in: registry, key: "PowerTelemetryData")
-        if let systemLoad = Self.integer(in: telemetry ?? [:], key: "SystemLoad"),
+        let smcSampledAt = rawData.smcPower?.sampledAt ?? rawData.sampledAt
+        self.liveSystemPower = rawData.smcPower?.systemWatts.map {
+            Self.observation(
+                $0,
+                unit: .watts,
+                kind: .measured,
+                domain: .system,
+                source: .smc,
+                sampledAt: smcSampledAt,
+                freshnessLimit: PowerObservationFreshness.live,
+                stability: .privateABI,
+                accessTier: .enhanced,
+                confidence: .medium
+            )
+        }
+
+        let controllerSystemLoadMilliwatts = Self.integer(in: telemetry ?? [:], key: "SystemLoad")
+        if let systemLoad = controllerSystemLoadMilliwatts,
            BatteryValueLimits.controllerSystemLoadMilliwatts.contains(systemLoad) {
             self.controllerSystemLoad = Self.observation(
                 Double(systemLoad) / PowerUnitConversion.milliUnitsPerUnit,
@@ -394,10 +448,34 @@ struct BatterySnapshot: Equatable {
             self.adapterCapability = nil
         }
 
-        let smcSampledAt = rawData.smcPower?.sampledAt ?? rawData.sampledAt
-        self.inputVoltage = rawData.smcPower?.inputVolts.map {
-            Self.observation(
-                $0,
+        let telemetryInputVoltage = externalConnected
+            ? Self.scaledInteger(
+                in: telemetry ?? [:],
+                key: "SystemVoltageIn",
+                divisor: PowerUnitConversion.milliUnitsPerUnit,
+                rawRange: BatteryValueLimits.adapterVoltageMillivolts
+            )
+            : nil
+        let telemetryInputCurrent = externalConnected
+            ? Self.scaledInteger(
+                in: telemetry ?? [:],
+                key: "SystemCurrentIn",
+                divisor: PowerUnitConversion.milliUnitsPerUnit,
+                rawRange: BatteryValueLimits.telemetryInputCurrentMilliamps
+            )
+            : nil
+        let telemetryInputPower = externalConnected
+            ? Self.scaledInteger(
+                in: telemetry ?? [:],
+                key: "SystemPowerIn",
+                divisor: PowerUnitConversion.milliUnitsPerUnit,
+                rawRange: BatteryValueLimits.telemetryInputPowerMilliwatts
+            )
+            : nil
+
+        if let volts = rawData.smcPower?.inputVolts {
+            self.inputVoltage = Self.observation(
+                volts,
                 unit: .volts,
                 kind: .measured,
                 domain: .input,
@@ -409,10 +487,26 @@ struct BatterySnapshot: Equatable {
                 accessTier: .enhanced,
                 confidence: .medium
             )
+        } else if let volts = telemetryInputVoltage {
+            self.inputVoltage = Self.observation(
+                volts,
+                unit: .volts,
+                kind: .measured,
+                domain: .input,
+                direction: .input,
+                source: .batteryController,
+                sampledAt: rawData.sampledAt,
+                freshnessLimit: PowerObservationFreshness.controller,
+                stability: .undocumentedSchema,
+                confidence: .medium
+            )
+        } else {
+            self.inputVoltage = nil
         }
-        self.inputCurrent = rawData.smcPower?.inputAmps.map {
-            Self.observation(
-                $0,
+
+        if let amps = rawData.smcPower?.inputAmps {
+            self.inputCurrent = Self.observation(
+                amps,
                 unit: .amperes,
                 kind: .measured,
                 domain: .input,
@@ -424,10 +518,26 @@ struct BatterySnapshot: Equatable {
                 accessTier: .enhanced,
                 confidence: .medium
             )
+        } else if let amps = telemetryInputCurrent {
+            self.inputCurrent = Self.observation(
+                amps,
+                unit: .amperes,
+                kind: .measured,
+                domain: .input,
+                direction: .input,
+                source: .batteryController,
+                sampledAt: rawData.sampledAt,
+                freshnessLimit: PowerObservationFreshness.controller,
+                stability: .undocumentedSchema,
+                confidence: .medium
+            )
+        } else {
+            self.inputCurrent = nil
         }
-        self.liveInputPower = rawData.smcPower?.inputWatts.map {
-            Self.observation(
-                $0,
+
+        if let watts = rawData.smcPower?.inputWatts {
+            self.liveInputPower = Self.observation(
+                watts,
                 unit: .watts,
                 kind: .measured,
                 domain: .input,
@@ -439,7 +549,31 @@ struct BatterySnapshot: Equatable {
                 accessTier: .enhanced,
                 confidence: .medium
             )
+        } else if let watts = telemetryInputPower {
+            self.liveInputPower = Self.observation(
+                watts,
+                unit: .watts,
+                kind: .measured,
+                domain: .input,
+                direction: .input,
+                source: .batteryController,
+                sampledAt: rawData.sampledAt,
+                freshnessLimit: PowerObservationFreshness.controller,
+                stability: .undocumentedSchema,
+                confidence: .medium
+            )
+        } else {
+            self.liveInputPower = nil
         }
+
+        let wallEstimates = Self.wallPowerEstimates(
+            from: telemetry,
+            systemLoadMilliwatts: controllerSystemLoadMilliwatts,
+            isExternallyPowered: externalConnected,
+            sampledAt: rawData.sampledAt
+        )
+        self.estimatedWallPower = wallEstimates.wallPower
+        self.adapterEfficiencyLoss = wallEstimates.efficiencyLoss
         self.offeredPowerContracts = Self.offeredContracts(
             from: rawData.portPower,
             isExternallyPowered: externalConnected,
@@ -451,6 +585,7 @@ struct BatterySnapshot: Equatable {
             at: rawData.sampledAt
         )
         self.ioReportPower = rawData.ioReportPower
+        self.gpuPower = rawData.gpuPower
 
         self.officialCondition = rawData.systemHealth?.condition
         self.officialMaximumCapacityPercentage = rawData.systemHealth?.maximumCapacityPercentage
@@ -478,6 +613,7 @@ struct BatterySnapshot: Equatable {
             key: "Optimized Battery Charging Engaged"
         )
         self.lowPowerModeActive = Self.boolean(in: powerSourceData, key: "LPM Active")
+            ?? rawData.powerCondition?.isLowPowerModeEnabled
         self.permanentFailureStatus = Self.nonNegativeInteger(
             in: registry,
             key: "PermanentFailureStatus"
@@ -523,24 +659,19 @@ struct BatterySnapshot: Equatable {
     private static func batteryFlow(
         smc: SMCPowerReading?,
         gaugePower: Double?,
+        telemetryBatteryPower: Double?,
         currentAmps: Double?,
         isCharging: Bool,
         isExternallyPowered: Bool,
         sampledAt: Date
     ) -> ElectricalObservation? {
         if let smcPower = smc?.batteryWatts {
-            let signedPower: Double
-            if smcPower < 0 {
-                signedPower = smcPower
-            } else if let currentAmps, abs(currentAmps) >= BatteryValueLimits.minimumDirectionalCurrentAmps {
-                signedPower = currentAmps < 0 ? -smcPower : smcPower
-            } else if isCharging {
-                signedPower = smcPower
-            } else if !isExternallyPowered {
-                signedPower = -smcPower
-            } else {
-                signedPower = smcPower
-            }
+            let signedPower = normalizedBatteryFlow(
+                smcPower,
+                currentAmps: currentAmps,
+                isCharging: isCharging,
+                isExternallyPowered: isExternallyPowered
+            )
             return observation(
                 signedPower,
                 unit: .watts,
@@ -555,19 +686,126 @@ struct BatterySnapshot: Equatable {
                 confidence: .medium
             )
         }
-        guard let gaugePower else { return nil }
+        if let gaugePower {
+            return observation(
+                gaugePower,
+                unit: .watts,
+                kind: .measured,
+                domain: .battery,
+                direction: direction(forBatteryPower: gaugePower),
+                source: .batteryRegistry,
+                sampledAt: sampledAt,
+                freshnessLimit: PowerObservationFreshness.controller,
+                stability: .undocumentedSchema,
+                confidence: .medium
+            )
+        }
+        guard let telemetryBatteryPower else { return nil }
+        let signedPower = normalizedBatteryFlow(
+            telemetryBatteryPower,
+            currentAmps: currentAmps,
+            isCharging: isCharging,
+            isExternallyPowered: isExternallyPowered
+        )
         return observation(
-            gaugePower,
+            signedPower,
             unit: .watts,
-            kind: .measured,
+            kind: .estimated,
             domain: .battery,
-            direction: direction(forBatteryPower: gaugePower),
-            source: .batteryRegistry,
+            direction: direction(forBatteryPower: signedPower),
+            source: .batteryController,
             sampledAt: sampledAt,
             freshnessLimit: PowerObservationFreshness.controller,
             stability: .undocumentedSchema,
-            confidence: .medium
+            confidence: .low
         )
+    }
+
+    private static func normalizedBatteryFlow(
+        _ power: Double,
+        currentAmps: Double?,
+        isCharging: Bool,
+        isExternallyPowered: Bool
+    ) -> Double {
+        if power < 0 {
+            return power
+        }
+        if let currentAmps, abs(currentAmps) >= BatteryValueLimits.minimumDirectionalCurrentAmps {
+            return currentAmps < 0 ? -power : power
+        }
+        if isCharging {
+            return power
+        }
+        if !isExternallyPowered {
+            return -power
+        }
+        return power
+    }
+
+    private static func wallPowerEstimates(
+        from telemetry: [String: Any]?,
+        systemLoadMilliwatts: Int?,
+        isExternallyPowered: Bool,
+        sampledAt: Date
+    ) -> (wallPower: ElectricalObservation?, efficiencyLoss: ElectricalObservation?) {
+        guard isExternallyPowered,
+              let telemetry,
+              let systemLoadMilliwatts, systemLoadMilliwatts > 0,
+              let systemEnergy = positiveInteger(in: telemetry, key: "SystemEnergyConsumed") else {
+            return (nil, nil)
+        }
+        let ratio = Double(systemLoadMilliwatts) / Double(systemEnergy)
+        guard BatteryRegistryScale.milliwattsPerMicroWattHourPerSecondRange.contains(ratio) else {
+            return (nil, nil)
+        }
+
+        let wallPower: ElectricalObservation?
+        if let rawWallEnergy = positiveInteger(in: telemetry, key: "WallEnergyEstimate") {
+            let watts = Double(rawWallEnergy)
+                * BatteryRegistryScale.milliwattsPerMicroWattHourPerSecond
+                / PowerUnitConversion.milliUnitsPerUnit
+            wallPower = BatteryValueLimits.estimatedWallPowerWatts.contains(watts)
+                ? observation(
+                    watts,
+                    unit: .watts,
+                    kind: .estimated,
+                    domain: .input,
+                    direction: .input,
+                    source: .batteryController,
+                    sampledAt: sampledAt,
+                    freshnessLimit: PowerObservationFreshness.controller,
+                    stability: .undocumentedSchema,
+                    confidence: .low
+                )
+                : nil
+        } else {
+            wallPower = nil
+        }
+
+        let efficiencyLoss: ElectricalObservation?
+        if let rawLoss = nonNegativeInteger(in: telemetry, key: "AdapterEfficiencyLoss") {
+            let watts = Double(rawLoss)
+                * BatteryRegistryScale.milliwattsPerMicroWattHourPerSecond
+                / PowerUnitConversion.milliUnitsPerUnit
+            efficiencyLoss = BatteryValueLimits.adapterEfficiencyLossWatts.contains(watts)
+                ? observation(
+                    watts,
+                    unit: .watts,
+                    kind: .estimated,
+                    domain: .adapter,
+                    direction: .input,
+                    source: .batteryController,
+                    sampledAt: sampledAt,
+                    freshnessLimit: PowerObservationFreshness.controller,
+                    stability: .undocumentedSchema,
+                    confidence: .low
+                )
+                : nil
+        } else {
+            efficiencyLoss = nil
+        }
+
+        return (wallPower, efficiencyLoss)
     }
 
     private static func direction(forBatteryPower power: Double) -> ElectricalDirection? {
@@ -594,6 +832,7 @@ struct BatterySnapshot: Equatable {
             }
             return PowerContract(
                 portNumber: source.portNumber,
+                connectorKind: source.connectorKind,
                 voltageVolts: option.voltageVolts,
                 currentAmps: option.maximumCurrentAmps,
                 maximumPowerWatts: option.maximumPowerWatts,
@@ -624,6 +863,7 @@ struct BatterySnapshot: Equatable {
             return source.advertisedOptions.map { option in
                 PowerContract(
                     portNumber: source.portNumber,
+                    connectorKind: source.connectorKind,
                     voltageVolts: option.voltageVolts,
                     currentAmps: option.maximumCurrentAmps,
                     maximumPowerWatts: option.maximumPowerWatts,
@@ -949,6 +1189,10 @@ private enum BatteryValueLimits {
     static let chargingVoltageMillivolts = 1...100_000
     static let chargingCurrentMilliamps = 0...100_000
     static let controllerSystemLoadMilliwatts = 0...500_000
+    static let telemetryInputCurrentMilliamps = 1...100_000
+    static let telemetryInputPowerMilliwatts = 1...500_000
+    static let estimatedWallPowerWatts = 0.1...600.0
+    static let adapterEfficiencyLossWatts = 0.0...200.0
     static let adapterWatts = 1...500
     static let adapterVoltageMillivolts = 1...100_000
     static let adapterCurrentMilliamps = 1...20_000
@@ -964,6 +1208,8 @@ private enum BatteryValueLimits {
 private enum BatteryRegistryScale {
     static let temperatureHundredthsPerCelsius = 100.0
     static let temperatureTenthsPerCelsius = 10.0
+    static let milliwattsPerMicroWattHourPerSecond = 3.6
+    static let milliwattsPerMicroWattHourPerSecondRange = 3.2...4.0
 }
 
 private enum BatteryCellPolicy {

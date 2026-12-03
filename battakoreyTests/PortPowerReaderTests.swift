@@ -33,4 +33,13 @@ final class PortPowerReaderTests: XCTestCase {
         XCTAssertEqual(PortPowerDecoder.kind(from: "Brick ID"), .brickIdentity)
         XCTAssertEqual(PortPowerDecoder.kind(from: "Future Source"), .unknown("Future Source"))
     }
+
+    func testClassifiesUSBTypeCAndMagSafePortConnectors() {
+        XCTAssertEqual(PortPowerDecoder.connectorKind(type: 2, description: nil), .usbTypeC)
+        XCTAssertEqual(PortPowerDecoder.connectorKind(type: nil, description: "USB-C"), .usbTypeC)
+        XCTAssertEqual(PortPowerDecoder.connectorKind(type: 17, description: "MagSafe 3"), .magSafe)
+        XCTAssertEqual(PortPowerDecoder.connectorKind(type: nil, description: "MagSafe"), .magSafe)
+        XCTAssertNil(PortPowerDecoder.connectorKind(type: 5, description: "HDMI"))
+        XCTAssertNil(PortPowerDecoder.connectorKind(type: nil, description: nil))
+    }
 }

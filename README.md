@@ -54,9 +54,9 @@ While in charging, there will be Tako's favourite tentacle beside it!
 
 Open the menu bar item to see live status, capacity, electrical, adapter, and diagnostic data. Preferences controls every optional row, while the Battery Internals submenu adds per-cell voltage, learned capacity, resistance, daily charge range, gauge relearn state, controller counters, and lifetime extremes when the battery controller exposes them.
 
-Battakorey combines macOS power-source APIs with read-only `AppleSmartBattery` IORegistry properties. It also reads the `PPBR`, `VD0R`, `ID0R`, and `PDTR` AppleSMC keys for responsive battery and input power measurements. The optional Component Power section samples CPU, GPU, Neural Engine, memory, and display energy through IOReport.
+Battakorey combines macOS power-source APIs with read-only `AppleSmartBattery` IORegistry properties, `IOPortFeaturePowerSource` USB-C and MagSafe PD contracts, and public `IOKit.pwr_mgt` condition advisories. It reads the `PPBR`, `PSTR`, `VD0R`, `ID0R`, `PDTR`, and `PD0R` AppleSMC keys for responsive battery, system, and input power measurements, falling back to `AppleSmartBattery` `PowerTelemetryData` when SMC rails are unavailable. The optional Component Power section samples CPU, GPU, Neural Engine, memory, and display energy through IOReport, with live GPU power and power-budget telemetry from `IOAccelerator` when available.
 
-AppleSMC and IOReport are undocumented interfaces that vary by hardware and macOS release. IOReport is loaded at runtime, and unavailable channels or implausible values are omitted instead of causing the app to fail.
+AppleSMC, IOReport, and `IOAccelerator` power properties are undocumented interfaces that vary by hardware and macOS release. IOReport is loaded at runtime, entitlement-gated zero counters are suppressed rather than shown as `0.00 W`, and unavailable channels or implausible values are omitted instead of causing the app to fail.
 
 On desktop Macs without a built-in battery, Battakorey keeps system and input-power telemetry available while omitting battery-only values reported as zero by the hardware registry. If a confirmed MacBook does not report its expected battery, the menu shows a warning that can be disabled in Preferences.
 

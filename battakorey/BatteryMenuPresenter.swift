@@ -193,6 +193,13 @@ struct BatteryMenuPresenter {
                 value: String(format: "%.1f W", target)
             ))
         }
+        if let systemPower = battery.liveSystemPower?.value {
+            rows.append(BatteryMenuRow(
+                id: .systemPower,
+                title: "System Power",
+                value: String(format: "%.1f W", systemPower)
+            ))
+        }
         if let systemPower = battery.controllerSystemLoad?.value {
             rows.append(BatteryMenuRow(
                 id: .systemDraw,
@@ -222,7 +229,7 @@ struct BatteryMenuPresenter {
         for contract in battery.negotiatedPowerContracts {
             rows.append(BatteryMenuRow(
                 id: .pdContract,
-                title: "USB-C PD Contract",
+                title: pdContractTitle(for: contract.connectorKind),
                 value: formattedContract(contract)
             ))
         }
@@ -240,20 +247,53 @@ struct BatteryMenuPresenter {
                 value: String(format: "%.2fV @ %.2fA", voltage, current)
             ))
         }
+        if let wallPower = battery.estimatedWallPower?.value {
+            rows.append(BatteryMenuRow(
+                id: .wallPower,
+                title: "Estimated Wall Power",
+                value: String(format: "%.1f W", wallPower)
+            ))
+        }
+        if let adapterLoss = battery.adapterEfficiencyLoss?.value {
+            rows.append(BatteryMenuRow(
+                id: .adapterLoss,
+                title: "Adapter Conversion Loss",
+                value: String(format: "%.1f W", adapterLoss)
+            ))
+        }
         return rows
     }
 
     private func componentPowerRows(for battery: BatterySnapshot) -> [BatteryMenuRow] {
-        guard let power = battery.ioReportPower else { return [] }
         var rows: [BatteryMenuRow] = []
-        appendPower(power.cpuPower, id: .cpuPower, title: "CPU", to: &rows)
-        appendPower(power.gpuPower, id: .gpuPower, title: "GPU", to: &rows)
-        appendPower(power.anePower, id: .anePower, title: "Neural Engine", to: &rows)
-        appendPower(power.memoryPower, id: .memoryPower, title: "Memory", to: &rows)
-        appendPower(power.gpuMemoryPower, id: .gpuMemoryPower, title: "GPU SRAM", to: &rows)
-        appendPower(power.displayPower, id: .displayPower, title: "Built-in Display", to: &rows)
+        appendPower(battery.ioReportPower?.cpuPower, id: .cpuPower, title: "CPU", to: &rows)
+        appendPower(battery.effectiveGPUPower, id: .gpuPower, title: "GPU", to: &rows)
+        if let gpuLimit = battery.gpuPowerLimit,
+           gpuLimit.unit == .watts,
+           gpuLimit.value.isFinite,
+           gpuLimit.value > 0 {
+            rows.append(BatteryMenuRow(
+                id: .gpuPowerLimit,
+                title: "GPU Power Limit",
+                value: String(format: "%.1f W", gpuLimit.value)
+            ))
+        }
+        appendPower(battery.ioReportPower?.anePower, id: .anePower, title: "Neural Engine", to: &rows)
+        appendPower(battery.ioReportPower?.memoryPower, id: .memoryPower, title: "Memory", to: &rows)
         appendPower(
-            power.externalDisplayPower,
+            battery.ioReportPower?.gpuMemoryPower,
+            id: .gpuMemoryPower,
+            title: "GPU SRAM",
+            to: &rows
+        )
+        appendPower(
+            battery.ioReportPower?.displayPower,
+            id: .displayPower,
+            title: "Built-in Display",
+            to: &rows
+        )
+        appendPower(
+            battery.ioReportPower?.externalDisplayPower,
             id: .externalDisplayPower,
             title: "External Displays",
             to: &rows
@@ -431,6 +471,20 @@ struct BatteryMenuPresenter {
                     value: thermalPressure(pressure)
                 ))
             }
+            if let warning = condition.thermalWarning {
+                rows.append(BatteryMenuRow(
+                    id: .thermalWarning,
+                    title: "Thermal Warning",
+                    value: thermalWarning(warning)
+                ))
+            }
+            if let advisory = condition.systemLoadAdvisory {
+                rows.append(BatteryMenuRow(
+                    id: .systemLoadAdvisory,
+                    title: "System Load Advisory",
+                    value: formattedSystemLoadAdvisory(advisory)
+                ))
+            }
             if let limits = condition.cpuPowerLimits {
                 let values = [
                     limits.processorSpeedPercentage.map { "Speed \($0)%" },
@@ -541,6 +595,9 @@ struct BatteryMenuPresenter {
         if battery.isFullyCharged {
             return "Fully Charged"
         }
+        if battery.powerSource == .ups && !battery.isExternallyPowered {
+            return "On UPS Power"
+        }
         if battery.isExternallyPowered {
             return "On AC Power"
         }
@@ -606,6 +663,39 @@ struct BatteryMenuPresenter {
         case .fair: return "Fair"
         case .serious: return "Serious"
         case .critical: return "Critical"
+        }
+    }
+
+    private func thermalWarning(_ warning: ThermalWarning) -> String {
+        switch warning {
+        case .normal: return "Normal"
+        case .warning: return "Warning"
+        case .critical: return "Critical"
+        }
+    }
+
+    private func formattedSystemLoadAdvisory(_ advisory: SystemLoadAdvisory) -> String {
+        let combined = systemLoadAdvisoryLevel(advisory.combined)
+        if let thermal = advisory.thermal, thermal != advisory.combined {
+            return "\(combined) · Thermal \(systemLoadAdvisoryLevel(thermal))"
+        }
+        return combined
+    }
+
+    private func systemLoadAdvisoryLevel(_ level: SystemLoadAdvisoryLevel) -> String {
+        switch level {
+        case .bad: return "Bad"
+        case .ok: return "OK"
+        case .great: return "Great"
+        }
+    }
+
+    private func pdContractTitle(for connectorKind: PortPowerConnectorKind) -> String {
+        switch connectorKind {
+        case .magSafe:
+            return "MagSafe PD Contract"
+        case .usbTypeC, .unknown:
+            return "USB-C PD Contract"
         }
     }
 

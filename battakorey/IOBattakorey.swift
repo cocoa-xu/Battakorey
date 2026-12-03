@@ -14,6 +14,7 @@ extension BatteryInfoProviding {
 final class IOKitBatteryInfoProvider: BatteryInfoProviding {
     private let smcPowerReader = SMCPowerReader()
     private let ioReportPowerReader = IOReportPowerReader()
+    private let gpuPowerReader = GPUPowerReader()
     private let systemHealthReader = SystemBatteryHealthReader()
     private let portPowerReader = PortPowerReader()
     private let powerConditionReader = PowerConditionReader()
@@ -63,18 +64,19 @@ final class IOKitBatteryInfoProvider: BatteryInfoProviding {
         let date = Date()
         let uptime = ProcessInfo.processInfo.systemUptime
         let registry = registryProperties(at: uptime) ?? [:]
-        let powerSource = powerSourceDescription()
+        let powerSourceInfo = powerSourceDescription()
         let hasBattery = (registry["BatteryInstalled"] as? NSNumber)?.boolValue == true
-            || powerSource != nil
+            || powerSourceInfo.hasInternalBattery
         let rawData = BatteryRawData(
             registry: registry,
-            powerSource: powerSource ?? [:],
+            powerSource: powerSourceInfo.description ?? [:],
             adapter: externalPowerAdapterDetails(),
             hasBattery: hasBattery,
             hardwareProfile: hardwareProfileReader.profile(),
             smcPower: smcPowerReader.read(at: date),
             ioReportPower: ioReportPowerReader?.read(),
-            systemHealth: systemHealthReader.read(at: date),
+            gpuPower: gpuPowerReader.read(at: date),
+            systemHealth: hasBattery ? systemHealthReader.read(at: date) : nil,
             portPower: portPower(at: date, uptime: uptime),
             powerCondition: powerConditionReader.read(at: date),
             sampledAt: date
@@ -133,20 +135,31 @@ final class IOKitBatteryInfoProvider: BatteryInfoProviding {
         return cachedPortPower
     }
 
-    private func powerSourceDescription() -> [String: Any]? {
+    private func powerSourceDescription() -> (description: [String: Any]?, hasInternalBattery: Bool) {
         let blob = IOPSCopyPowerSourcesInfo().takeRetainedValue()
         let sources = IOPSCopyPowerSourcesList(blob).takeRetainedValue() as [AnyObject]
+        var upsDescription: [String: Any]?
 
         for source in sources {
             guard let description = IOPSGetPowerSourceDescription(blob, source)?.takeUnretainedValue()
                 as? [String: Any] else {
                 continue
             }
-            if description["Type"] as? String == "InternalBattery" {
-                return description
+            let type = description[kIOPSTypeKey] as? String
+            if type == kIOPSInternalBatteryType {
+                return (description, true)
+            }
+            if upsDescription == nil, type == kIOPSUPSType {
+                upsDescription = description
             }
         }
-        return nil
+        if let upsDescription {
+            return (upsDescription, false)
+        }
+        if let providingType = IOPSGetProvidingPowerSourceType(blob)?.takeUnretainedValue() as String? {
+            return ([kIOPSPowerSourceStateKey: providingType], false)
+        }
+        return (nil, false)
     }
 
     private func externalPowerAdapterDetails() -> [String: Any]? {

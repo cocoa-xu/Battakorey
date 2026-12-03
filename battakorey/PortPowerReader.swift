@@ -14,12 +14,35 @@ enum PortPowerSourceKind: Equatable {
     case unknown(String)
 }
 
+enum PortPowerConnectorKind: Equatable, Hashable {
+    case usbTypeC
+    case magSafe
+    case unknown(String)
+}
+
 struct PortPowerSourceReading: Equatable {
     let portNumber: Int
+    let connectorKind: PortPowerConnectorKind
     let kind: PortPowerSourceKind
     let advertisedOptions: [PortPowerOption]
     let selectedOption: PortPowerOption?
     let connectionActive: Bool?
+
+    init(
+        portNumber: Int,
+        connectorKind: PortPowerConnectorKind = .usbTypeC,
+        kind: PortPowerSourceKind,
+        advertisedOptions: [PortPowerOption],
+        selectedOption: PortPowerOption?,
+        connectionActive: Bool?
+    ) {
+        self.portNumber = portNumber
+        self.connectorKind = connectorKind
+        self.kind = kind
+        self.advertisedOptions = advertisedOptions
+        self.selectedOption = selectedOption
+        self.connectionActive = connectionActive
+    }
 }
 
 struct PortPowerReading: Equatable {
@@ -74,6 +97,21 @@ enum PortPowerDecoder {
         }
     }
 
+    static func connectorKind(type: Int?, description: String?) -> PortPowerConnectorKind? {
+        if let description {
+            if description == "USB-C" {
+                return .usbTypeC
+            }
+            if description.hasPrefix("MagSafe") {
+                return .magSafe
+            }
+        }
+        if type == PortRegistryValue.usbTypeC {
+            return .usbTypeC
+        }
+        return nil
+    }
+
     private static func positiveInteger(_ value: Any?) -> Int? {
         guard let number = value as? NSNumber, number.intValue > 0 else { return nil }
         return number.intValue
@@ -81,23 +119,35 @@ enum PortPowerDecoder {
 }
 
 final class PortPowerReader {
+    private struct PortConnectionKey: Hashable {
+        let connectorKind: PortPowerConnectorKind
+        let portNumber: Int
+    }
+
     private let portClasses = [
+        "IOPort",
         "AppleHPMInterfaceType10",
         "AppleHPMInterfaceType11",
         "AppleHPMInterfaceType12",
         "AppleHPMInterfaceType18",
         "AppleTCControllerType10",
-        "AppleTCControllerType11",
-        "IOPort"
+        "AppleTCControllerType11"
     ]
 
     func read(at date: Date = Date()) -> PortPowerReading? {
         let connections = portConnections()
         var sources: [PortPowerSourceReading] = []
         enumerate("IOPortFeaturePowerSource") { service in
-            guard isUSBTypeC(service), let portNumber = portNumber(service) else { return }
+            let parentContext = parentPortContext(of: service)
+            guard let connectorKind = connectorKind(of: service) ?? parentContext.connectorKind,
+                  let portNumber = portNumber(of: service) ?? parentContext.portNumber else {
+                return
+            }
+            let key = PortConnectionKey(connectorKind: connectorKind, portNumber: portNumber)
+            let connectionActive = parentContext.connectionActive ?? connections[key]
             let source = PortPowerSourceReading(
                 portNumber: portNumber,
+                connectorKind: connectorKind,
                 kind: PortPowerDecoder.kind(from: property("PowerSourceName", of: service) as? String),
                 advertisedOptions: PortPowerDecoder.options(
                     from: property("PowerSourceOptions", of: service)
@@ -105,7 +155,7 @@ final class PortPowerReader {
                 selectedOption: PortPowerDecoder.option(
                     from: property("WinningPowerSourceOption", of: service)
                 ),
-                connectionActive: connections[portNumber]
+                connectionActive: connectionActive
             )
             if !source.advertisedOptions.isEmpty || source.selectedOption != nil {
                 sources.append(source)
@@ -113,36 +163,80 @@ final class PortPowerReader {
         }
         guard !sources.isEmpty else { return nil }
         sources.sort {
-            ($0.portNumber, sortOrder($0.kind)) < ($1.portNumber, sortOrder($1.kind))
+            (connectorSortOrder($0.connectorKind), $0.portNumber, sortOrder($0.kind))
+                < (connectorSortOrder($1.connectorKind), $1.portNumber, sortOrder($1.kind))
         }
         return PortPowerReading(sources: sources, sampledAt: date)
     }
 
-    private func portConnections() -> [Int: Bool] {
-        var connections: [Int: Bool] = [:]
+    private func portConnections() -> [PortConnectionKey: Bool] {
+        var connections: [PortConnectionKey: Bool] = [:]
         for className in portClasses {
             enumerate(className) { service in
-                guard isUSBTypeC(service), let number = portNumber(service),
-                      let active = (property("ConnectionActive", of: service) as? NSNumber)?.boolValue else {
+                guard let connectorKind = connectorKind(of: service),
+                      let number = portNumber(of: service),
+                      let active = boolean("ConnectionActive", of: service) else {
                     return
                 }
-                connections[number] = (connections[number] ?? false) || active
+                let key = PortConnectionKey(connectorKind: connectorKind, portNumber: number)
+                connections[key] = (connections[key] ?? false) || active
             }
         }
         return connections
     }
 
-    private func isUSBTypeC(_ service: io_service_t) -> Bool {
+    private func parentPortContext(of service: io_service_t) -> (
+        connectorKind: PortPowerConnectorKind?,
+        portNumber: Int?,
+        connectionActive: Bool?
+    ) {
+        var current = service
+        var ownsCurrent = false
+        var resolvedKind: PortPowerConnectorKind?
+        var resolvedNumber: Int?
+        var resolvedActive: Bool?
+
+        for _ in 0..<PortRegistryLookup.maxParentHops {
+            var parent: io_registry_entry_t = 0
+            let status = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
+            if ownsCurrent {
+                IOObjectRelease(current)
+                ownsCurrent = false
+            }
+            guard status == KERN_SUCCESS, parent != IO_OBJECT_NULL else { break }
+            current = parent
+            ownsCurrent = true
+
+            if resolvedKind == nil {
+                resolvedKind = connectorKind(of: current)
+            }
+            if resolvedNumber == nil {
+                resolvedNumber = portNumber(of: current)
+            }
+            if resolvedActive == nil {
+                resolvedActive = boolean("ConnectionActive", of: current)
+            }
+            if resolvedKind != nil, resolvedNumber != nil, resolvedActive != nil {
+                break
+            }
+        }
+        if ownsCurrent {
+            IOObjectRelease(current)
+        }
+        return (resolvedKind, resolvedNumber, resolvedActive)
+    }
+
+    private func connectorKind(of service: io_registry_entry_t) -> PortPowerConnectorKind? {
         let type = integer("ParentBuiltInPortType", of: service)
             ?? integer("ParentPortType", of: service)
-        if let type { return type == PortRegistryValue.usbTypeC }
+            ?? integer("PortType", of: service)
         let description = property("ParentBuiltInPortTypeDescription", of: service) as? String
             ?? property("ParentPortTypeDescription", of: service) as? String
             ?? property("PortTypeDescription", of: service) as? String
-        return description == "USB-C"
+        return PortPowerDecoder.connectorKind(type: type, description: description)
     }
 
-    private func portNumber(_ service: io_service_t) -> Int? {
+    private func portNumber(of service: io_registry_entry_t) -> Int? {
         let value = integer("ParentBuiltInPortNumber", of: service)
             ?? integer("ParentPortNumber", of: service)
             ?? integer("PortNumber", of: service)
@@ -150,11 +244,15 @@ final class PortPowerReader {
         return value
     }
 
-    private func integer(_ key: String, of service: io_service_t) -> Int? {
+    private func boolean(_ key: String, of service: io_registry_entry_t) -> Bool? {
+        (property(key, of: service) as? NSNumber)?.boolValue
+    }
+
+    private func integer(_ key: String, of service: io_registry_entry_t) -> Int? {
         (property(key, of: service) as? NSNumber)?.intValue
     }
 
-    private func property(_ key: String, of service: io_service_t) -> Any? {
+    private func property(_ key: String, of service: io_registry_entry_t) -> Any? {
         IORegistryEntryCreateCFProperty(
             service,
             key as CFString,
@@ -182,6 +280,14 @@ final class PortPowerReader {
         }
     }
 
+    private func connectorSortOrder(_ kind: PortPowerConnectorKind) -> Int {
+        switch kind {
+        case .magSafe: return 0
+        case .usbTypeC: return 1
+        case .unknown: return 2
+        }
+    }
+
     private func sortOrder(_ kind: PortPowerSourceKind) -> Int {
         switch kind {
         case .usbPD: return 0
@@ -198,6 +304,10 @@ private enum PortPowerUnit {
 
 private enum PortRegistryValue {
     static let usbTypeC = 2
+}
+
+private enum PortRegistryLookup {
+    static let maxParentHops = 3
 }
 
 private enum IORegistryReadOption {
