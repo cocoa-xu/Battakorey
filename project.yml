@@ -49,10 +49,10 @@ targets:
         CODE_SIGN_ENTITLEMENTS: battakorey/Battakorey.entitlements
         CODE_SIGN_IDENTITY: "${CODE_SIGN_IDENTITY}"
         CODE_SIGN_STYLE: Manual
-        CURRENT_PROJECT_VERSION: 48
+        CURRENT_PROJECT_VERSION: 49
         ENABLE_APP_SANDBOX: NO
         ENABLE_HARDENED_RUNTIME: YES
-        MARKETING_VERSION: 2.4.0
+        MARKETING_VERSION: 2.5.0
         PRODUCT_BUNDLE_IDENTIFIER: moe.uwucocoa.battakorey
       configs:
         Release:
