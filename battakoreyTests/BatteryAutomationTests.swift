@@ -51,6 +51,74 @@ final class BatteryAutomationStateTests: XCTestCase {
         XCTAssertNotNil(payload["sampledAt"] as? String)
         XCTAssertTrue(capabilities.allSatisfy { $0["sampledAt"] == nil })
     }
+
+    func testExportsMachineValuesForNewTelemetryReadings() throws {
+        let sampledAt = Date(timeIntervalSince1970: 1_000)
+        let rawData = BatteryRawData(
+            registry: [
+                "BatteryInstalled": false,
+                "ExternalConnected": true,
+                "PowerTelemetryData": [
+                    "SystemLoad": 18_000,
+                    "SystemEnergyConsumed": 5_000,
+                    "WallEnergyEstimate": 5_600,
+                    "AdapterEfficiencyLoss": 600
+                ]
+            ],
+            powerSource: [:],
+            adapter: nil,
+            hasBattery: false,
+            smcPower: SMCPowerReading(
+                batteryWatts: nil,
+                inputVolts: nil,
+                inputAmps: nil,
+                inputWatts: nil,
+                systemWatts: 19.2,
+                sampledAt: sampledAt
+            ),
+            gpuPower: GPUPowerReading(
+                filteredWatts: 14.25,
+                absoluteLimitWatts: 181.8,
+                sampledAt: sampledAt
+            ),
+            powerCondition: PowerConditionReading(
+                thermalPressure: .nominal,
+                thermalWarning: .normal,
+                cpuPowerLimits: nil,
+                systemLoadAdvisory: SystemLoadAdvisory(
+                    combined: .ok,
+                    thermal: .great,
+                    battery: .ok,
+                    user: .ok
+                ),
+                isLowPowerModeEnabled: false,
+                sampledAt: sampledAt
+            ),
+            sampledAt: sampledAt
+        )
+        let state = BatteryAutomationState(visibility: .all)
+        state.update(
+            snapshot: try XCTUnwrap(BatterySnapshot(rawData: rawData)),
+            sampledAt: sampledAt
+        )
+
+        let electrical = try XCTUnwrap(state.payload(for: .electrical)?["readings"] as? [[String: Any]])
+        let systemPower = try XCTUnwrap(electrical.first { $0["id"] as? String == "systemPower" })
+        XCTAssertEqual(try XCTUnwrap(systemPower["value"] as? Double), 19.2, accuracy: 0.001)
+        XCTAssertEqual(systemPower["unit"] as? String, "watts")
+
+        let components = try XCTUnwrap(state.payload(for: .componentPower)?["readings"] as? [[String: Any]])
+        let gpuPower = try XCTUnwrap(components.first { $0["id"] as? String == "gpuPower" })
+        let gpuLimit = try XCTUnwrap(components.first { $0["id"] as? String == "gpuPowerLimit" })
+        XCTAssertEqual(try XCTUnwrap(gpuPower["value"] as? Double), 14.25, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(gpuLimit["value"] as? Double), 181.8, accuracy: 0.001)
+
+        let diagnostics = try XCTUnwrap(state.payload(for: .diagnostics)?["readings"] as? [[String: Any]])
+        let advisory = try XCTUnwrap(diagnostics.first { $0["id"] as? String == "systemLoadAdvisory" })
+        let advisoryValue = try XCTUnwrap(advisory["value"] as? [String: Any])
+        XCTAssertEqual(advisoryValue["combined"] as? String, "ok")
+        XCTAssertEqual(advisoryValue["thermal"] as? String, "great")
+    }
 }
 
 @MainActor

@@ -1,4 +1,5 @@
 import Foundation
+import IOKit
 
 struct HardwareProfile: Equatable {
     let machineName: String
@@ -18,6 +19,17 @@ struct HardwareProfile: Equatable {
 }
 
 enum HardwareProfileDecoder {
+    private static let knownFamilies = [
+        "MacBook Pro",
+        "MacBook Air",
+        "MacBook",
+        "Mac Studio",
+        "Mac mini",
+        "Mac Pro",
+        "iMac Pro",
+        "iMac"
+    ]
+
     static func decode(_ data: Data) -> HardwareProfile? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let items = root["SPHardwareDataType"] as? [[String: Any]],
@@ -26,10 +38,22 @@ enum HardwareProfileDecoder {
         }
         return HardwareProfile(machineName: machineName)
     }
+
+    static func decodeProductName(_ rawName: String) -> HardwareProfile? {
+        let trimmed = rawName
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0")))
+        guard !trimmed.isEmpty else { return nil }
+        for family in knownFamilies {
+            if trimmed == family || trimmed.hasPrefix("\(family) ") || trimmed.hasPrefix("\(family)(") {
+                return HardwareProfile(machineName: family)
+            }
+        }
+        return nil
+    }
 }
 
 final class HardwareProfileReader {
-    private let dataProvider: () -> Data?
+    private let profileProvider: () -> HardwareProfile?
     private var hasReadProfile = false
     private var cachedProfile: HardwareProfile?
 
@@ -37,16 +61,48 @@ final class HardwareProfileReader {
         timeout: TimeInterval = HardwareProfilePolicy.processTimeout,
         dataProvider: (() -> Data?)? = nil
     ) {
-        self.dataProvider = dataProvider ?? {
-            Self.runSystemProfiler(timeout: timeout)
+        if let dataProvider {
+            self.profileProvider = {
+                dataProvider().flatMap(HardwareProfileDecoder.decode)
+            }
+        } else {
+            self.profileProvider = {
+                Self.readDeviceTreeProfile()
+                    ?? Self.runSystemProfiler(timeout: timeout).flatMap(HardwareProfileDecoder.decode)
+            }
         }
     }
 
     func profile() -> HardwareProfile? {
         guard !hasReadProfile else { return cachedProfile }
-        cachedProfile = dataProvider().flatMap(HardwareProfileDecoder.decode)
+        cachedProfile = profileProvider()
         hasReadProfile = true
         return cachedProfile
+    }
+
+    private static func readDeviceTreeProfile() -> HardwareProfile? {
+        let entry = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product")
+        guard entry != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(entry) }
+
+        guard let value = IORegistryEntryCreateCFProperty(
+            entry,
+            "product-name" as CFString,
+            kCFAllocatorDefault,
+            HardwareProfileRegistryOption.none
+        )?.takeRetainedValue() else {
+            return nil
+        }
+
+        let rawName: String?
+        if let data = value as? Data {
+            rawName = String(data: data, encoding: .utf8)
+        } else if let text = value as? String {
+            rawName = text
+        } else {
+            rawName = nil
+        }
+        return rawName.flatMap(HardwareProfileDecoder.decodeProductName)
     }
 
     private static func runSystemProfiler(timeout: TimeInterval) -> Data? {
@@ -83,4 +139,8 @@ private enum HardwareProfilePolicy {
 
 private enum HardwareProfileProcessStatus {
     static let success: Int32 = 0
+}
+
+private enum HardwareProfileRegistryOption {
+    static let none: IOOptionBits = 0
 }

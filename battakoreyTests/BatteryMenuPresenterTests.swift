@@ -192,6 +192,96 @@ final class BatteryMenuPresenterTests: XCTestCase {
         XCTAssertEqual(detailSections.flatMap(\.rows).map(\.id), [.cellVoltages])
     }
 
+    func testFormatsDesktopSystemPowerGPUFallbackWallEstimatesAndDiagnostics() throws {
+        let sampledAt = Date(timeIntervalSince1970: 1_000)
+        let rawData = BatteryRawData(
+            registry: [
+                "BatteryInstalled": false,
+                "ExternalConnected": true,
+                "PowerTelemetryData": [
+                    "SystemLoad": 18_000,
+                    "SystemEnergyConsumed": 5_000,
+                    "WallEnergyEstimate": 5_600,
+                    "AdapterEfficiencyLoss": 600
+                ]
+            ],
+            powerSource: [:],
+            adapter: nil,
+            hasBattery: false,
+            smcPower: SMCPowerReading(
+                batteryWatts: nil,
+                inputVolts: 12.1,
+                inputAmps: 1.5,
+                inputWatts: 18.15,
+                systemWatts: 19.2,
+                sampledAt: sampledAt
+            ),
+            gpuPower: GPUPowerReading(
+                filteredWatts: 14.25,
+                absoluteLimitWatts: 181.8,
+                sampledAt: sampledAt
+            ),
+            portPower: PortPowerReading(
+                sources: [
+                    PortPowerSourceReading(
+                        portNumber: 1,
+                        connectorKind: .magSafe,
+                        kind: .usbPD,
+                        advertisedOptions: [],
+                        selectedOption: PortPowerOption(
+                            voltageVolts: 28,
+                            maximumCurrentAmps: 5,
+                            maximumPowerWatts: 140
+                        ),
+                        connectionActive: true
+                    )
+                ],
+                sampledAt: sampledAt
+            ),
+            powerCondition: PowerConditionReading(
+                thermalPressure: .nominal,
+                thermalWarning: .normal,
+                cpuPowerLimits: nil,
+                systemLoadAdvisory: SystemLoadAdvisory(
+                    combined: .ok,
+                    thermal: .great,
+                    battery: .ok,
+                    user: .ok
+                ),
+                isLowPowerModeEnabled: false,
+                sampledAt: sampledAt
+            ),
+            sampledAt: sampledAt
+        )
+
+        let battery = try XCTUnwrap(BatterySnapshot(rawData: rawData))
+        let rows = rowValues(in: presenter.sections(for: battery))
+
+        XCTAssertEqual(rows["System Power"], "19.2 W")
+        XCTAssertEqual(rows["GPU"], "14.25 W")
+        XCTAssertEqual(rows["GPU Power Limit"], "181.8 W")
+        XCTAssertEqual(rows["MagSafe PD Contract"], "Port 1 · 28.0V @ 5.0A · 140 W")
+        XCTAssertEqual(rows["Estimated Wall Power"], "20.2 W")
+        XCTAssertEqual(rows["Adapter Conversion Loss"], "2.2 W")
+        XCTAssertEqual(rows["Thermal Warning"], "Normal")
+        XCTAssertEqual(rows["System Load Advisory"], "OK · Thermal Great")
+        XCTAssertEqual(rows["Low Power Mode"], "Off")
+    }
+
+    func testFormatsUPSStatusOnBatteryFreeDevice() throws {
+        let rawData = BatteryRawData(
+            registry: ["BatteryInstalled": false],
+            powerSource: ["Type": "UPS", "Power Source State": "UPS Power"],
+            adapter: nil,
+            hasBattery: false
+        )
+        let battery = try XCTUnwrap(BatterySnapshot(rawData: rawData))
+        let rows = rowValues(in: presenter.sections(for: battery))
+
+        XCTAssertEqual(rows["Status"], "On UPS Power")
+        XCTAssertEqual(rows["Power Source"], "UPS Power")
+    }
+
     private func rowValues(in sections: [BatteryMenuSection]) -> [String: String] {
         Dictionary(uniqueKeysWithValues: sections.flatMap(\.rows).map { ($0.title, $0.value) })
     }

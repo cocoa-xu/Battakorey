@@ -59,17 +59,17 @@ enum BatteryAutomationCapability: String, CaseIterable, Identifiable {
         case .electrical:
             [
                 .temperature, .voltage, .current, .batteryPower, .chargeTarget,
-                .systemDraw
+                .systemPower, .systemDraw
             ]
         case .powerAdapter:
             [
                 .adapterRating, .powerContract, .liveInput, .dcInputRail,
-                .pdContract
+                .wallPower, .adapterLoss, .pdContract
             ]
         case .componentPower:
             [
-                .cpuPower, .gpuPower, .anePower, .memoryPower, .gpuMemoryPower,
-                .displayPower, .externalDisplayPower
+                .cpuPower, .gpuPower, .gpuPowerLimit, .anePower, .memoryPower,
+                .gpuMemoryPower, .displayPower, .externalDisplayPower
             ]
         case .diagnostics:
             [
@@ -77,7 +77,7 @@ enum BatteryAutomationCapability: String, CaseIterable, Identifiable {
                 .cellDisconnects, .notChargingReason, .slowChargingReason,
                 .chargeInterruption, .adapterErrors, .publicHealthHint,
                 .capacityEstimated, .batteryFailureModes, .thermalPressure,
-                .cpuPowerLimits
+                .thermalWarning, .systemLoadAdvisory, .cpuPowerLimits
             ]
         case .batteryInternals:
             [
@@ -268,12 +268,16 @@ final class BatteryAutomationState: @unchecked Sendable {
             return battery.batteryFlow.map { ($0.value, "watts") }
         case .chargeTarget:
             return battery.chargingTargetPower.map { ($0.value, "watts") }
+        case .systemPower:
+            return battery.liveSystemPower.map { ($0.value, "watts") }
         case .systemDraw:
             return battery.controllerSystemLoad.map { ($0.value, "watts") }
         case .cpuPower:
             return battery.ioReportPower?.cpuWatts.map { ($0, "watts") }
         case .gpuPower:
-            return battery.ioReportPower?.gpuWatts.map { ($0, "watts") }
+            return battery.effectiveGPUPower.map { ($0.value, "watts") }
+        case .gpuPowerLimit:
+            return battery.gpuPowerLimit.map { ($0.value, "watts") }
         case .anePower:
             return battery.ioReportPower?.aneWatts.map { ($0, "watts") }
         case .memoryPower:
@@ -296,6 +300,10 @@ final class BatteryAutomationState: @unchecked Sendable {
                 return nil
             }
             return (["volts": voltage, "amperes": current], nil)
+        case .wallPower:
+            return battery.estimatedWallPower.map { ($0.value, "watts") }
+        case .adapterLoss:
+            return battery.adapterEfficiencyLoss.map { ($0.value, "watts") }
         case .pdContract:
             guard battery.negotiatedPowerContracts.indices.contains(occurrence) else {
                 return nil
@@ -313,8 +321,15 @@ final class BatteryAutomationState: @unchecked Sendable {
             return battery.notChargingReason.map { ($0, nil) }
         case .slowChargingReason:
             return battery.slowChargingReason.map { ($0, nil) }
-        case .chargeInterruption, .thermalPressure:
+        case .chargeInterruption, .thermalPressure, .thermalWarning:
             return (row.value, nil)
+        case .systemLoadAdvisory:
+            guard let advisory = battery.powerCondition?.systemLoadAdvisory else { return nil }
+            var value: [String: Any] = ["combined": advisoryLevelName(advisory.combined)]
+            if let thermal = advisory.thermal { value["thermal"] = advisoryLevelName(thermal) }
+            if let battery = advisory.battery { value["battery"] = advisoryLevelName(battery) }
+            if let user = advisory.user { value["user"] = advisoryLevelName(user) }
+            return (value, nil)
         case .adapterErrors:
             return (row.value.components(separatedBy: " · "), nil)
         case .publicHealthHint:
@@ -391,8 +406,17 @@ final class BatteryAutomationState: @unchecked Sendable {
     private func contract(_ contract: PowerContract) -> [String: Any] {
         var value: [String: Any] = ["volts": contract.voltageVolts]
         if let port = contract.portNumber { value["port"] = port }
+        if contract.connectorKind == .magSafe { value["connector"] = "magSafe" }
         if let current = contract.currentAmps { value["amperes"] = current }
         if let power = contract.maximumPowerWatts { value["watts"] = power }
         return value
+    }
+
+    private func advisoryLevelName(_ level: SystemLoadAdvisoryLevel) -> String {
+        switch level {
+        case .bad: return "bad"
+        case .ok: return "ok"
+        case .great: return "great"
+        }
     }
 }

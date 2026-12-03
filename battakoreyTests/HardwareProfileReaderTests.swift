@@ -51,6 +51,35 @@ final class HardwareProfileReaderTests: XCTestCase {
         XCTAssertEqual(readCount, 1)
     }
 
+    func testNormalizesDeviceTreeProductNames() {
+        XCTAssertEqual(
+            HardwareProfileDecoder.decodeProductName("Mac Studio (2025)\0"),
+            HardwareProfile(machineName: "Mac Studio")
+        )
+        XCTAssertEqual(
+            HardwareProfileDecoder.decodeProductName("MacBook Pro (16-inch, 2024)"),
+            HardwareProfile(machineName: "MacBook Pro")
+        )
+        XCTAssertEqual(
+            HardwareProfileDecoder.decodeProductName("MacBook Air (15-inch)"),
+            HardwareProfile(machineName: "MacBook Air")
+        )
+        XCTAssertEqual(
+            HardwareProfileDecoder.decodeProductName("Mac mini (2024)"),
+            HardwareProfile(machineName: "Mac mini")
+        )
+        XCTAssertEqual(
+            HardwareProfileDecoder.decodeProductName("iMac Pro (2017)"),
+            HardwareProfile(machineName: "iMac Pro")
+        )
+        XCTAssertEqual(
+            HardwareProfileDecoder.decodeProductName("iMac (24-inch)"),
+            HardwareProfile(machineName: "iMac")
+        )
+        XCTAssertNil(HardwareProfileDecoder.decodeProductName("Future Workstation"))
+        XCTAssertNil(HardwareProfileDecoder.decodeProductName(""))
+    }
+
     private func decodedProfile(machineName: String) -> HardwareProfile? {
         HardwareProfileDecoder.decode(profile(machineName: machineName))
     }

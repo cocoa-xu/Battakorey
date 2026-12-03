@@ -68,4 +68,54 @@ final class IOReportPowerReaderTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(reading.cpuWatts), 2, accuracy: 0.000_001)
         XCTAssertEqual(reading.measurementWindow, 1.5)
     }
+
+    func testDecodesIndexedAndMultiDieDisplayChannelsWithoutOverlap() throws {
+        let reading = try XCTUnwrap(IOReportPowerDecoder.reading(
+            from: [
+                IOReportEnergySample(channel: "CPU Energy", unit: "mJ", energy: 2_000),
+                IOReportEnergySample(channel: "DISP0", unit: "mJ", energy: 400),
+                IOReportEnergySample(channel: "DIE_1_DISP1", unit: "mJ", energy: 200),
+                IOReportEnergySample(channel: "DISPEXT0", unit: "mJ", energy: 500),
+                IOReportEnergySample(channel: "DIE_1_DISPEXT1", unit: "mJ", energy: 250)
+            ],
+            duration: 1
+        ))
+
+        XCTAssertEqual(try XCTUnwrap(reading.displayWatts), 0.6, accuracy: 0.000_001)
+        XCTAssertEqual(try XCTUnwrap(reading.externalDisplayWatts), 0.75, accuracy: 0.000_001)
+    }
+
+    func testSuppressesGatedAllZeroPMGRChannelsWhilePreservingLiveGPUEnergy() throws {
+        let reading = try XCTUnwrap(IOReportPowerDecoder.reading(
+            from: [
+                IOReportEnergySample(channel: "CPU Energy", unit: "mJ", energy: 0),
+                IOReportEnergySample(channel: "ANE0", unit: "mJ", energy: 0),
+                IOReportEnergySample(channel: "DRAM0", unit: "mJ", energy: 0),
+                IOReportEnergySample(channel: "DISP0", unit: "mJ", energy: 0),
+                IOReportEnergySample(channel: "DISPEXT0", unit: "mJ", energy: 0),
+                IOReportEnergySample(channel: "GPU Energy", unit: "nJ", energy: 18_500_000_000)
+            ],
+            duration: 1
+        ))
+
+        XCTAssertNil(reading.cpuWatts)
+        XCTAssertNil(reading.aneWatts)
+        XCTAssertNil(reading.memoryWatts)
+        XCTAssertNil(reading.displayWatts)
+        XCTAssertNil(reading.externalDisplayWatts)
+        XCTAssertEqual(try XCTUnwrap(reading.gpuWatts), 18.5, accuracy: 0.000_001)
+    }
+
+    func testReturnsNilWhenAllPMGRChannelsAreGatedZeroWithoutGPUChannel() {
+        let reading = IOReportPowerDecoder.reading(
+            from: [
+                IOReportEnergySample(channel: "CPU Energy", unit: "mJ", energy: 0),
+                IOReportEnergySample(channel: "ANE0", unit: "mJ", energy: 0),
+                IOReportEnergySample(channel: "DRAM0", unit: "mJ", energy: 0)
+            ],
+            duration: 1
+        )
+
+        XCTAssertNil(reading)
+    }
 }

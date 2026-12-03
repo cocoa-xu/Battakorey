@@ -6,6 +6,7 @@ struct SMCPowerReading: Equatable {
     let inputVolts: Double?
     let inputAmps: Double?
     let inputWatts: Double?
+    let systemWatts: Double?
     let batteryTemperatureCelsius: Double?
     let sampledAt: Date
 
@@ -14,6 +15,7 @@ struct SMCPowerReading: Equatable {
         inputVolts: Double?,
         inputAmps: Double?,
         inputWatts: Double?,
+        systemWatts: Double? = nil,
         batteryTemperatureCelsius: Double? = nil,
         sampledAt: Date = Date()
     ) {
@@ -21,6 +23,7 @@ struct SMCPowerReading: Equatable {
         self.inputVolts = inputVolts
         self.inputAmps = inputAmps
         self.inputWatts = inputWatts
+        self.systemWatts = systemWatts
         self.batteryTemperatureCelsius = batteryTemperatureCelsius
         self.sampledAt = sampledAt
     }
@@ -33,17 +36,24 @@ final class SMCPowerReader {
         let batteryWatts = value(for: .batteryPower)
         let inputVolts = value(for: .inputVoltage)
         let inputAmps = value(for: .inputCurrent)
-        let inputWatts = value(for: .inputPower) ?? product(inputVolts, inputAmps)
+        let inputWatts = value(for: .inputPower)
+            ?? value(for: .dcInRailPower)
+            ?? product(inputVolts, inputAmps)
+        let systemWatts = value(for: .systemPower)
         let temperatures = [PowerRail.batteryTemperature1, .batteryTemperature2]
             .compactMap(value)
-        let batteryTemperature = temperatures.isEmpty
-            ? nil
-            : temperatures.reduce(0, +) / Double(temperatures.count)
+        let batteryTemperature: Double?
+        if !temperatures.isEmpty {
+            batteryTemperature = temperatures.reduce(0, +) / Double(temperatures.count)
+        } else {
+            batteryTemperature = value(for: .batteryTemperature0)
+        }
 
         guard batteryWatts != nil
             || inputVolts != nil
             || inputAmps != nil
             || inputWatts != nil
+            || systemWatts != nil
             || batteryTemperature != nil else {
             return nil
         }
@@ -52,6 +62,7 @@ final class SMCPowerReader {
             inputVolts: inputVolts,
             inputAmps: inputAmps,
             inputWatts: inputWatts,
+            systemWatts: systemWatts,
             batteryTemperatureCelsius: batteryTemperature,
             sampledAt: date
         )
@@ -90,6 +101,9 @@ private enum PowerRail: String {
     case inputVoltage = "VD0R"
     case inputCurrent = "ID0R"
     case inputPower = "PDTR"
+    case dcInRailPower = "PD0R"
+    case systemPower = "PSTR"
+    case batteryTemperature0 = "TB0T"
     case batteryTemperature1 = "TB1T"
     case batteryTemperature2 = "TB2T"
 
@@ -101,9 +115,11 @@ private enum PowerRail: String {
             return SMCValueLimits.inputVoltageVolts
         case .inputCurrent:
             return SMCValueLimits.inputCurrentAmps
-        case .inputPower:
+        case .inputPower, .dcInRailPower:
             return SMCValueLimits.inputPowerWatts
-        case .batteryTemperature1, .batteryTemperature2:
+        case .systemPower:
+            return SMCValueLimits.systemPowerWatts
+        case .batteryTemperature0, .batteryTemperature1, .batteryTemperature2:
             return SMCValueLimits.batteryTemperatureCelsius
         }
     }
@@ -120,12 +136,16 @@ private struct AppleSMCKey {
 }
 
 private final class AppleSMCClient {
+    private enum CachedMetadata {
+        case present(AppleSMCMetadata)
+        case missing
+    }
+
     private var connection: io_connect_t = 0
+    private var metadataCache: [UInt32: CachedMetadata] = [:]
 
     deinit {
-        if connection != 0 {
-            IOServiceClose(connection)
-        }
+        disconnect()
     }
 
     func numericValue(for key: AppleSMCKey) -> Double? {
@@ -151,28 +171,66 @@ private final class AppleSMCClient {
         return true
     }
 
-    private func reading(for key: AppleSMCKey) -> (payload: [UInt8], type: UInt32)? {
+    private func disconnect() {
+        if connection != 0 {
+            IOServiceClose(connection)
+            connection = 0
+        }
+        metadataCache.removeAll()
+    }
+
+    private func metadata(for key: AppleSMCKey) -> AppleSMCMetadata? {
+        if let cached = metadataCache[key.encoded] {
+            switch cached {
+            case let .present(metadata):
+                return metadata
+            case .missing:
+                return nil
+            }
+        }
+
         var metadataRequest = AppleSMCMessage()
         metadataRequest.key = key.encoded
         metadataRequest.operation = AppleSMCOperation.readMetadata.rawValue
-        guard let metadataResponse = exchange(metadataRequest) else { return nil }
+        let outcome = exchange(metadataRequest)
+        guard case let .success(metadataResponse) = outcome else {
+            if case .rejected = outcome {
+                metadataCache[key.encoded] = .missing
+            }
+            return nil
+        }
 
         let length = metadataResponse.metadata.length
-        guard length > 0, length <= AppleSMCConnection.maximumPayloadLength else { return nil }
+        guard length > 0, length <= AppleSMCConnection.maximumPayloadLength else {
+            metadataCache[key.encoded] = .missing
+            return nil
+        }
+        metadataCache[key.encoded] = .present(metadataResponse.metadata)
+        return metadataResponse.metadata
+    }
+
+    private func reading(for key: AppleSMCKey) -> (payload: [UInt8], type: UInt32)? {
+        guard let keyMetadata = metadata(for: key) else { return nil }
 
         var valueRequest = AppleSMCMessage()
         valueRequest.key = key.encoded
-        valueRequest.metadata = metadataResponse.metadata
+        valueRequest.metadata = keyMetadata
         valueRequest.operation = AppleSMCOperation.readValue.rawValue
-        guard var valueResponse = exchange(valueRequest) else { return nil }
+        guard case var .success(valueResponse) = exchange(valueRequest) else { return nil }
 
         let payload = withUnsafeBytes(of: &valueResponse.payload) {
-            Array($0.prefix(Int(length)))
+            Array($0.prefix(Int(keyMetadata.length)))
         }
-        return (payload, metadataResponse.metadata.type)
+        return (payload, keyMetadata.type)
     }
 
-    private func exchange(_ request: AppleSMCMessage) -> AppleSMCMessage? {
+    private enum ExchangeOutcome {
+        case success(AppleSMCMessage)
+        case rejected
+        case transportFailure
+    }
+
+    private func exchange(_ request: AppleSMCMessage) -> ExchangeOutcome {
         var request = request
         var response = AppleSMCMessage()
         var responseSize = MemoryLayout<AppleSMCMessage>.stride
@@ -184,8 +242,12 @@ private final class AppleSMCClient {
             &response,
             &responseSize
         )
-        guard result == KERN_SUCCESS, response.result == 0 else { return nil }
-        return response
+        guard result == KERN_SUCCESS else {
+            disconnect()
+            return .transportFailure
+        }
+        guard response.result == 0 else { return .rejected }
+        return .success(response)
     }
 }
 
@@ -194,18 +256,24 @@ private enum SMCValueDecoder {
         switch dataTypeName(type) {
         case SMCDataType.float:
             return decodeFloat(bytes).map(Double.init)
+        case SMCDataType.ioFixed:
+            return decodeIOFixed(bytes)
         case SMCDataType.unsignedByte:
             return bytes.first.map(Double.init)
         case SMCDataType.unsignedWord:
             return unsignedInteger(bytes, count: SMCDataSize.word).map { Double($0) }
         case SMCDataType.unsignedDoubleWord:
             return unsignedInteger(bytes, count: SMCDataSize.doubleWord).map { Double($0) }
+        case SMCDataType.unsignedQuadWord:
+            return unsignedInteger(bytes, count: SMCDataSize.quadWord).map { Double($0) }
         case SMCDataType.signedByte:
             return bytes.first.map { Double(Int8(bitPattern: $0)) }
         case SMCDataType.signedWord:
             return signedInteger(bytes, count: SMCDataSize.word).map { Double($0) }
         case SMCDataType.signedDoubleWord:
             return signedInteger(bytes, count: SMCDataSize.doubleWord).map { Double($0) }
+        case SMCDataType.signedQuadWord:
+            return signedInteger(bytes, count: SMCDataSize.quadWord).map { Double($0) }
         default:
             return fixedPoint(bytes, type: type)
         }
@@ -218,6 +286,16 @@ private enum SMCValueDecoder {
             destination.copyBytes(from: bytes.prefix(MemoryLayout<UInt32>.size))
         }
         let value = Float(bitPattern: UInt32(littleEndian: bits))
+        return value.isFinite ? value : nil
+    }
+
+    private static func decodeIOFixed(_ bytes: [UInt8]) -> Double? {
+        guard bytes.count >= MemoryLayout<Int64>.size else { return nil }
+        var raw: Int64 = 0
+        withUnsafeMutableBytes(of: &raw) { destination in
+            destination.copyBytes(from: bytes.prefix(MemoryLayout<Int64>.size))
+        }
+        let value = Double(Int64(littleEndian: raw)) / SMCFixedPointFormat.ioFixedScale
         return value.isFinite ? value : nil
     }
 
@@ -275,6 +353,7 @@ private enum SMCDataSize {
     static let byte = 1
     static let word = 2
     static let doubleWord = 4
+    static let quadWord = 8
 }
 
 private enum SMCFixedPointFormat {
@@ -286,16 +365,20 @@ private enum SMCFixedPointFormat {
     static let radixMarker = UInt8(ascii: "p")
     static let maximumFractionalBits = UInt16.bitWidth
     static let hexadecimalRadix = 16
+    static let ioFixedScale = 65_536.0
 }
 
 private enum SMCDataType {
     static let float = "flt "
+    static let ioFixed = "ioft"
     static let unsignedByte = "ui8 "
     static let unsignedWord = "ui16"
     static let unsignedDoubleWord = "ui32"
+    static let unsignedQuadWord = "ui64"
     static let signedByte = "si8 "
     static let signedWord = "si16"
     static let signedDoubleWord = "si32"
+    static let signedQuadWord = "si64"
 }
 
 private enum SMCValueLimits {
@@ -303,6 +386,7 @@ private enum SMCValueLimits {
     static let inputVoltageVolts = 0.0...100.0
     static let inputCurrentAmps = -50.0...50.0
     static let inputPowerWatts = -500.0...500.0
+    static let systemPowerWatts = 0.0...500.0
     static let batteryTemperatureCelsius = -20.0...120.0
 }
 

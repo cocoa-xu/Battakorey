@@ -101,16 +101,35 @@ enum IOReportPowerDecoder {
                 add(watts, to: &memoryWatts)
             case let channel where channel.hasPrefix("GPU SRAM"):
                 add(watts, to: &gpuMemoryWatts)
-            case "DISP":
-                add(watts, to: &displayWatts)
-            case "DISPEXT":
+            case let channel where channel.hasPrefix("DISPEXT"):
                 add(watts, to: &externalDisplayWatts)
+            case let channel where channel.hasPrefix("DISP"):
+                add(watts, to: &displayWatts)
             default:
                 continue
             }
         }
 
-        let cpuWatts = cpuPower(from: cpuAggregateWatts)
+        var cpuWatts = cpuPower(from: cpuAggregateWatts)
+
+        let pmgrValues = [
+            cpuWatts,
+            aneWatts,
+            memoryWatts,
+            gpuMemoryWatts,
+            displayWatts,
+            externalDisplayWatts
+        ]
+        if cpuWatts == 0, pmgrValues.compactMap({ $0 }).allSatisfy({ $0 == 0 }) {
+            // An active Mac cannot consume zero CPU energy over a valid sampling window;
+            // all-zero PMGR counters indicate entitlement-gated Energy Model channels.
+            cpuWatts = nil
+            aneWatts = nil
+            memoryWatts = nil
+            gpuMemoryWatts = nil
+            displayWatts = nil
+            externalDisplayWatts = nil
+        }
 
         let values = [
             cpuWatts,
@@ -222,7 +241,8 @@ final class IOReportPowerReader {
     }
 
     func read() -> IOReportPowerReading? {
-        guard let sample = api.createSamples(subscription, channels, nil)?.takeRetainedValue() else {
+        let sampleChannels = retainedSubscribedChannels ?? channels
+        guard let sample = api.createSamples(subscription, sampleChannels, nil)?.takeRetainedValue() else {
             previousSample = nil
             previousTimestamp = nil
             return nil
@@ -253,6 +273,18 @@ final class IOReportPowerReader {
 
 private final class IOReportAPI {
     typealias CopyAllChannels = @convention(c) (UInt64, UInt64) -> Unmanaged<CFDictionary>?
+    typealias CopyChannelsInGroup = @convention(c) (
+        CFString?,
+        CFString?,
+        UInt64,
+        UInt64,
+        UInt64
+    ) -> Unmanaged<CFDictionary>?
+    typealias MergeChannels = @convention(c) (
+        CFMutableDictionary,
+        CFDictionary,
+        UnsafeRawPointer?
+    ) -> Void
     typealias CreateSubscription = @convention(c) (
         UnsafeRawPointer?,
         CFMutableDictionary,
@@ -274,6 +306,8 @@ private final class IOReportAPI {
     typealias IntegerValue = @convention(c) (CFDictionary, Int32) -> Int64
 
     let copyAllChannels: CopyAllChannels
+    let copyChannelsInGroup: CopyChannelsInGroup?
+    let mergeChannels: MergeChannels?
     let createSubscription: CreateSubscription
     let createSamples: CreateSamples
     let createSamplesDelta: CreateSamplesDelta
@@ -303,6 +337,16 @@ private final class IOReportAPI {
 
         self.handle = handle
         self.copyAllChannels = copyAllChannels
+        self.copyChannelsInGroup = Self.resolve(
+            "IOReportCopyChannelsInGroup",
+            from: handle,
+            as: CopyChannelsInGroup.self
+        )
+        self.mergeChannels = Self.resolve(
+            "IOReportMergeChannels",
+            from: handle,
+            as: MergeChannels.self
+        )
         self.createSubscription = createSubscription
         self.createSamples = createSamples
         self.createSamplesDelta = createSamplesDelta
@@ -317,11 +361,12 @@ private final class IOReportAPI {
     }
 
     func makePowerChannels() -> CFMutableDictionary? {
-        guard let allChannels = copyAllChannels(
+        guard let sourceReport = copyEnergyGroupChannels()
+            ?? copyAllChannels(
                 IOReportAPIOption.default,
                 IOReportAPIOption.default
-              )?.takeRetainedValue(),
-              let source = channelArray(in: allChannels) else {
+            )?.takeRetainedValue(),
+              let source = channelArray(in: sourceReport) else {
             return nil
         }
 
@@ -343,8 +388,8 @@ private final class IOReportAPI {
         guard CFArrayGetCount(selected) > 0,
               let channels = CFDictionaryCreateMutableCopy(
                 kCFAllocatorDefault,
-                CFDictionaryGetCount(allChannels),
-                allChannels
+                CFDictionaryGetCount(sourceReport),
+                sourceReport
               ) else {
             return nil
         }
@@ -356,6 +401,43 @@ private final class IOReportAPI {
             Unmanaged.passUnretained(selected).toOpaque()
         )
         return channels
+    }
+
+    private func copyEnergyGroupChannels() -> CFDictionary? {
+        guard let copyChannelsInGroup else { return nil }
+        let energyModel = copyChannelsInGroup(
+            "Energy Model" as CFString,
+            nil,
+            IOReportAPIOption.default,
+            IOReportAPIOption.default,
+            IOReportAPIOption.default
+        )?.takeRetainedValue()
+        let energyCounters = copyChannelsInGroup(
+            "Energy Counters" as CFString,
+            nil,
+            IOReportAPIOption.default,
+            IOReportAPIOption.default,
+            IOReportAPIOption.default
+        )?.takeRetainedValue()
+
+        let hasModel = energyModel.flatMap(channelArray).map { CFArrayGetCount($0) > 0 } ?? false
+        let hasCounters = energyCounters.flatMap(channelArray).map { CFArrayGetCount($0) > 0 } ?? false
+
+        if hasModel, hasCounters,
+           let energyModel,
+           let energyCounters,
+           let mergeChannels,
+           let merged = CFDictionaryCreateMutableCopy(
+                kCFAllocatorDefault,
+                CFDictionaryGetCount(energyModel),
+                energyModel
+           ) {
+            mergeChannels(merged, energyCounters, nil)
+            return merged
+        }
+        if hasModel { return energyModel }
+        if hasCounters { return energyCounters }
+        return nil
     }
 
     func energySamples(in report: CFDictionary) -> [IOReportEnergySample] {
@@ -396,8 +478,8 @@ private final class IOReportAPI {
             || base.hasPrefix("ANE")
             || base.hasPrefix("DRAM")
             || base.hasPrefix("GPU SRAM")
-            || base == "DISP"
-            || base == "DISPEXT"
+            || base.hasPrefix("DISPEXT")
+            || base.hasPrefix("DISP")
     }
 
     private static func resolve<T>(
